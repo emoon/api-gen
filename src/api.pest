@@ -95,10 +95,19 @@ callbackdef = { ("callback") ~ name ~ ("(") ~ varlist? ~ (")") ~ retexp? }
 // functions (no `self` receiver) bound to hand-written `fl_<domain>_<fn>` bodies.
 // `#[attributes(service)]` marks foundation services whose slot names are already
 // the exported C symbol names and which can opt into the Rust service wrapper.
-apidef    = { (attributes | frame_context_attr)* ~ ("api") ~ name ~ ("{") ~ apifnlist? ~ ("}") }
+apidef    = { (attributes | frame_context_attr | vtable_attr)* ~ ("api") ~ name ~ ("{") ~ apifnlist? ~ ("}") }
 // `#[frame_context]` marks a block whose forwarders read or write the global frame
 // context; the Rust façade opens each with the configured frame guard.
 frame_context_attr = { ("#[frame_context]") }
+// `#[vtable("<service.id>")]` or `#[vtable("<service.id>", prefix = "<macro_prefix>")]`:
+// emits a LightWave-style service function-pointer table (with leading `void* ctx`),
+// C call macros (`<prefix>_<fn>(api, ...)`), and a safe Rust wrapper instead of
+// exported direct-link symbols. Every host slot must finish reading or copy any
+// borrowed `String`/pointer argument before returning, and all slots must be non-null.
+vtable_attr = { ("#[vtable(") ~ vtable_quoted_id ~ ((",") ~ ("prefix") ~ ("=") ~ vtable_quoted_prefix)? ~ (")]") }
+vtable_quoted_id = ${ "\"" ~ vtable_service_id ~ "\"" }
+vtable_quoted_prefix = ${ "\"" ~ name ~ "\"" }
+vtable_service_id = @{ (('a'..'z') | ('A'..'Z') | ('0'..'9') | "." | "_" | "-")+ }
 apifnlist = { (doc_comment | apifn)* }
 
 // Per-slot markers, in any combination. `[manual]` keeps the slot's

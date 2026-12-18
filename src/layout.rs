@@ -11,6 +11,8 @@
 use crate::api_parser::{ApiDef, ArrayType, FieldRef, Struct, Variable, VariableType};
 use std::collections::HashMap;
 
+pub(crate) const POINTER_SIZE: usize = 8;
+
 /// {size, align} in bytes for a scalar or extern type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAlign {

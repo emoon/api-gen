@@ -103,6 +103,9 @@ pub struct Variable {
     /// where its safe twin lives. The Rust façade takes the twin and lowers it at
     /// the call; the raw C / sys crossing is unchanged. Set in [`second_pass`].
     pub mirror: Option<MirrorRef>,
+    /// True when this value's type is a struct carrying `#[attributes(Default)]`.
+    /// Set in [`second_pass`].
+    pub has_default: bool,
     /// `[from(<host name>)]`: the paired host field is named this instead of name.
     pub from_host: Option<String>,
     /// `[with(<helper path>)]`: a hand-written host helper marshals this field whole.
@@ -217,6 +220,7 @@ impl Default for Variable {
             array_param: None,
             is_transfer: false,
             mirror: None,
+            has_default: false,
             from_host: None,
             with_helper: None,
             read_with: None,
@@ -338,6 +342,12 @@ impl Default for Function {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtableSpec {
+    pub service_name: String,
+    pub macro_prefix: Option<String>,
+}
+
 /// An `api <Domain> { ... }` block: a domain of free functions (no self) bound
 /// to hand-written `fl_<domain>_<fn>` bodies. c_gen emits the direct C prototypes
 /// and the call macros that route to them.
@@ -363,6 +373,10 @@ pub struct Api {
     /// context, so each opens with the configured frame guard
     /// (`Config::facade_frame_guard`). false => the forwarders are unchecked.
     pub is_frame_context: bool,
+    /// `#[vtable("<service.id>"[, prefix = "<macro_prefix>"])]`: emit a service
+    /// function-pointer struct (`void* ctx` + fn ptrs), C call macros, and a safe
+    /// Rust wrapper instead of exported direct-link symbols.
+    pub vtable: Option<VtableSpec>,
 }
 
 /// A `callback <Name>(args) -> ret` construct: a named C function-pointer typedef
@@ -1171,8 +1185,51 @@ impl ApiParser {
                     api.is_thread_safe = attrs.iter().any(|a| a == "thread_safe");
                 }
                 Rule::frame_context_attr => api.is_frame_context = true,
+                Rule::vtable_attr => {
+                    assert!(
+                        api.vtable.is_none(),
+                        "{}: duplicate #[vtable(...)] on api block",
+                        def_file
+                    );
+                    let mut service_name = String::new();
+                    let mut macro_prefix = None;
+                    for inner in entry.into_inner() {
+                        match inner.as_rule() {
+                            Rule::vtable_quoted_id => {
+                                if let Some(id) = inner.into_inner().next() {
+                                    service_name = id.as_str().to_owned();
+                                }
+                            }
+                            Rule::vtable_quoted_prefix => {
+                                if let Some(p) = inner.into_inner().next() {
+                                    macro_prefix = Some(p.as_str().to_owned());
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    api.vtable = Some(VtableSpec {
+                        service_name,
+                        macro_prefix,
+                    });
+                }
                 Rule::apifnlist => api.functions = Self::fill_api_fn_list(entry),
                 _ => (),
+            }
+        }
+
+        if api.vtable.is_some() {
+            assert!(
+                !api.is_service,
+                "{}: api `{}` cannot combine #[vtable(...)] with #[attributes(service)]",
+                def_file, api.name
+            );
+            for func in &api.functions {
+                assert!(
+                    !func.has_varargs,
+                    "{}: vtable api `{}` slot `{}` cannot use C varargs `...`",
+                    def_file, api.name, func.name
+                );
             }
         }
 
@@ -1653,6 +1710,7 @@ impl ApiParser {
         // `#[attributes(Mirror)]` struct -> the façade module its safe twin is emitted
         // into.
         let mut mirror_defs: Vec<(&Struct, &str)> = Vec::new();
+        let mut default_structs = HashSet::new();
         let mut enums_without_zero = HashSet::new();
         let mut opaque_structs = HashSet::new();
         // Regular enum -> its variant names, for checking a tagged union's `[tag(...)]`.
@@ -1671,6 +1729,9 @@ impl ApiParser {
                 }
                 if s.is_mirror() {
                     mirror_defs.push((s, &api_def.base_filename));
+                }
+                if s.has_attribute("Default") {
+                    default_structs.insert(s.name.to_owned());
                 }
             }
             for e in &api_def.enums {
@@ -1767,6 +1828,7 @@ impl ApiParser {
                         if let Some(mirror) = mirrors.get(&arg.type_name) {
                             arg.mirror = Some(mirror.clone());
                         }
+                        arg.has_default = default_structs.contains(&arg.type_name);
                     }
                 }
             }
@@ -1795,6 +1857,429 @@ impl ApiParser {
                 for func in &mut api.functions {
                     for arg in &mut func.function_args {
                         arg.opaque_view = opaque_views.get(&arg.type_name).cloned();
+                    }
+                }
+            }
+        }
+
+        Self::validate_vtable_apis(api_defs, naming);
+    }
+
+    fn is_c_keyword(ident: &str) -> bool {
+        matches!(
+            ident,
+            // C11/C23 keywords & underscore keywords
+            "auto"
+                | "break"
+                | "case"
+                | "char"
+                | "const"
+                | "continue"
+                | "default"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "extern"
+                | "float"
+                | "for"
+                | "goto"
+                | "if"
+                | "inline"
+                | "int"
+                | "long"
+                | "register"
+                | "restrict"
+                | "return"
+                | "short"
+                | "signed"
+                | "sizeof"
+                | "static"
+                | "struct"
+                | "switch"
+                | "typedef"
+                | "union"
+                | "unsigned"
+                | "void"
+                | "volatile"
+                | "while"
+                | "bool"
+                | "true"
+                | "false"
+                | "nullptr"
+                | "alignas"
+                | "alignof"
+                | "constexpr"
+                | "static_assert"
+                | "thread_local"
+                | "typeof"
+                | "typeof_unqual"
+                | "_Alignas"
+                | "_Alignof"
+                | "_Atomic"
+                | "_BitInt"
+                | "_Bool"
+                | "_Complex"
+                | "_Decimal32"
+                | "_Decimal64"
+                | "_Decimal128"
+                | "_Generic"
+                | "_Imaginary"
+                | "_Noreturn"
+                | "_Static_assert"
+                | "_Thread_local"
+                // Standard header macros pulled into generated headers
+                | "assert"
+                | "offsetof"
+                | "NULL"
+                | "EOF"
+                // C++ keywords (headers carry extern "C" for C++ consumers)
+                | "and"
+                | "and_eq"
+                | "asm"
+                | "bitand"
+                | "bitor"
+                | "catch"
+                | "char8_t"
+                | "char16_t"
+                | "char32_t"
+                | "class"
+                | "co_await"
+                | "co_return"
+                | "co_yield"
+                | "compl"
+                | "concept"
+                | "const_cast"
+                | "consteval"
+                | "constinit"
+                | "decltype"
+                | "delete"
+                | "dynamic_cast"
+                | "explicit"
+                | "export"
+                | "friend"
+                | "mutable"
+                | "namespace"
+                | "new"
+                | "noexcept"
+                | "not"
+                | "not_eq"
+                | "operator"
+                | "or"
+                | "or_eq"
+                | "private"
+                | "protected"
+                | "public"
+                | "reinterpret_cast"
+                | "requires"
+                | "static_cast"
+                | "template"
+                | "this"
+                | "throw"
+                | "try"
+                | "typeid"
+                | "typename"
+                | "using"
+                | "virtual"
+                | "wchar_t"
+                | "xor"
+                | "xor_eq"
+        )
+    }
+
+    pub(crate) fn vtable_scope_end<'a>(api: &'a Api, begin_fn: &Function) -> Option<&'a Function> {
+        let ends: Vec<&Function> = api
+            .functions
+            .iter()
+            .filter(|f| f.is_scope_end && f.function_args.is_empty() && f.return_val.is_none())
+            .collect();
+        if ends.is_empty() {
+            return None;
+        }
+        let begin_base = begin_fn
+            .name
+            .strip_suffix("_impl")
+            .unwrap_or(&begin_fn.name);
+        if let Some(stem) = begin_base.strip_prefix("begin_") {
+            let expected = format!("end_{}", stem);
+            return ends
+                .into_iter()
+                .find(|f| f.name.strip_suffix("_impl").unwrap_or(&f.name) == expected);
+        }
+        if let Some(stem) = begin_base.strip_prefix("push_") {
+            let expected = format!("pop_{}", stem);
+            return ends
+                .into_iter()
+                .find(|f| f.name.strip_suffix("_impl").unwrap_or(&f.name) == expected);
+        }
+        if begin_base == "begin" {
+            return ends
+                .into_iter()
+                .find(|f| f.name.strip_suffix("_impl").unwrap_or(&f.name) == "end");
+        }
+        None
+    }
+
+    fn validate_vtable_apis(api_defs: &[ApiDef], naming: &crate::naming::Naming) {
+        let mut c_names: HashMap<String, String> = HashMap::new();
+        let mut type_names: HashMap<String, String> = HashMap::new();
+        for def in api_defs {
+            for s in &def.structs {
+                type_names.insert(s.name.clone(), format!("struct `{}`", s.name));
+            }
+            for e in &def.enums {
+                type_names.insert(e.name.clone(), format!("enum `{}`", e.name));
+            }
+            for cb in &def.callbacks {
+                type_names.insert(cb.name.clone(), format!("callback `{}`", cb.name));
+            }
+            for ext in &def.externs {
+                type_names.insert(ext.name.clone(), format!("extern `{}`", ext.name));
+            }
+            for api in &def.apis {
+                if api.vtable.is_some() {
+                    continue;
+                }
+                type_names.insert(api.name.clone(), format!("api `{}`", api.name));
+                for func in &api.functions {
+                    let owner = format!("{}::{}", api.name, func.name);
+                    c_names.insert(func.c_name.clone(), owner.clone());
+                    let call_name = crate::c_gen::c_call_name(api, func);
+                    c_names.insert(call_name, owner.clone());
+                    if let Some(typed_macro) = crate::c_gen::direct_typed_macro_name(api, func) {
+                        c_names.insert(typed_macro, owner);
+                    }
+                }
+            }
+        }
+
+        for def in api_defs {
+            for api in &def.apis {
+                let Some(spec) = &api.vtable else {
+                    continue;
+                };
+                if let Some(prev) =
+                    type_names.insert(api.name.clone(), format!("vtable api `{}`", api.name))
+                {
+                    panic!(
+                        "{}: vtable api `{}` collides with {}",
+                        def.filename, api.name, prev
+                    );
+                }
+                assert!(
+                    !api.is_frame_context,
+                    "{}: vtable api `{}` does not support #[frame_context]",
+                    def.filename, api.name
+                );
+                assert!(
+                    !api.is_thread_safe,
+                    "{}: vtable api `{}` does not support #[attributes(thread_safe)]",
+                    def.filename, api.name
+                );
+
+                let prefix = spec
+                    .macro_prefix
+                    .as_deref()
+                    .unwrap_or(naming.func_prefix.as_ref());
+                let inline_stem = format!("{}_call", naming.c_type(&api.name).to_snake_case());
+                let mut rust_fields: HashSet<String> = ["ctx".to_owned()].into_iter().collect();
+                let mut rust_methods: HashSet<String> = [
+                    "from_raw".to_owned(),
+                    "as_raw".to_owned(),
+                    "clone".to_owned(),
+                    "SERVICE_NAME".to_owned(),
+                    "SERVICE_NAME_CSTR".to_owned(),
+                ]
+                .into_iter()
+                .collect();
+                let mut guard_names: HashSet<String> = HashSet::new();
+                let mut paired_ends: HashSet<&str> = HashSet::new();
+
+                for func in &api.functions {
+                    assert!(
+                        func.name != "ctx",
+                        "{}: vtable api `{}` slot cannot be named `ctx` (reserved for vtable context pointer)",
+                        def.filename, api.name
+                    );
+                    assert!(
+                        !Self::is_c_keyword(&func.name),
+                        "{}: vtable api `{}` slot `{}` is a C keyword",
+                        def.filename,
+                        api.name,
+                        func.name
+                    );
+                    assert!(
+                        !func.is_frame,
+                        "{}: vtable api `{}` slot `{}` does not support [frame]",
+                        def.filename, api.name, func.name
+                    );
+                    assert!(
+                        !func.is_drop,
+                        "{}: vtable api `{}` slot `{}` does not support [drop]",
+                        def.filename, api.name, func.name
+                    );
+                    assert!(
+                        !func.is_retained,
+                        "{}: vtable api `{}` slot `{}` does not support [retained]",
+                        def.filename, api.name, func.name
+                    );
+                    assert!(
+                        !func.is_status,
+                        "{}: vtable api `{}` slot `{}` does not support [status]",
+                        def.filename, api.name, func.name
+                    );
+                    assert!(
+                        !func.is_transfer && func.transfer_free.is_none(),
+                        "{}: vtable api `{}` slot `{}` does not support [transfer]",
+                        def.filename,
+                        api.name,
+                        func.name
+                    );
+                    assert!(
+                        !crate::rust_gen::RustGen::is_option_shape(func),
+                        "{}: vtable api `{}` slot `{}` does not support bool+out-param Option lowering",
+                        def.filename, api.name, func.name
+                    );
+
+                    for arg in &func.function_args {
+                        assert!(
+                            arg.name != "ctx",
+                            "{}: vtable api `{}` slot `{}` parameter cannot be named `ctx` (collides with leading `void* ctx`)",
+                            def.filename, api.name, func.name
+                        );
+                        assert!(
+                            arg.name != "_fl_vtable__" && arg.name != "vtable__",
+                            "{}: vtable api `{}` slot `{}` parameter `{}` collides with generated vtable receiver `_fl_vtable__`",
+                            def.filename, api.name, func.name, arg.name
+                        );
+                        assert!(
+                            !arg.is_transfer,
+                            "{}: vtable api `{}` slot `{}` parameter `{}` does not support [transfer]",
+                            def.filename, api.name, func.name, arg.name
+                        );
+                        assert!(
+                            arg.mirror.is_none(),
+                            "{}: vtable api `{}` slot `{}` parameter `{}` cannot use #[attributes(Mirror)] (requires direct-link frame arena); use a plain ABI struct with #[attributes(Default)]",
+                            def.filename, api.name, func.name, arg.name
+                        );
+                        assert!(
+                            !(arg.vtype == VariableType::Str && arg.array.is_some()),
+                            "{}: vtable api `{}` slot `{}` parameter `{}` cannot use a string array (requires direct-link frame arena)",
+                            def.filename, api.name, func.name, arg.name
+                        );
+                    }
+
+                    if func.is_scope_begin {
+                        let end_fn = Self::vtable_scope_end(api, func).unwrap_or_else(|| {
+                            panic!(
+                                "{}: vtable api `{}` [scope_begin] slot `{}` has no matching 0-arg void [scope_end] slot",
+                                def.filename, api.name, func.name
+                            )
+                        });
+                        assert!(
+                            paired_ends.insert(end_fn.name.as_str()),
+                            "{}: vtable api `{}` [scope_end] slot `{}` is paired with multiple [scope_begin] slots",
+                            def.filename, api.name, end_fn.name
+                        );
+                        let guard_name =
+                            crate::rust_gen::RustGen::vtable_scope_guard_name(api, func);
+                        assert!(
+                            guard_names.insert(guard_name.clone()),
+                            "{}: vtable api `{}` generates duplicate scope guard `{}`",
+                            def.filename,
+                            api.name,
+                            guard_name
+                        );
+                    }
+
+                    if func.is_scope_end {
+                        assert!(
+                            func.function_args.is_empty() && func.return_val.is_none(),
+                            "{}: vtable api `{}` [scope_end] slot `{}` must take no arguments and return void",
+                            def.filename, api.name, func.name
+                        );
+                    }
+
+                    let helper_name = format!("{}_{}", inline_stem, func.name);
+                    let macro_name = format!("{}_{}", prefix, func.name);
+                    let owner = format!("{}::{}", api.name, func.name);
+                    if let Some(prev) = c_names.insert(helper_name.clone(), owner.clone()) {
+                        panic!(
+                            "{}: vtable C helper `{}` for `{}` collides with `{}`",
+                            def.filename, helper_name, owner, prev
+                        );
+                    }
+                    if let Some(prev) = c_names.insert(macro_name.clone(), owner.clone()) {
+                        panic!(
+                            "{}: vtable C macro `{}` for `{}` collides with `{}`; set `prefix = \"...\"` on #[vtable]",
+                            def.filename, macro_name, owner, prev
+                        );
+                    }
+                    if crate::c_gen::has_vtable_convenience_macro(api, func) {
+                        let short_macro =
+                            format!("{}_{}", prefix, func.name.strip_suffix("_impl").unwrap());
+                        if let Some(prev) = c_names.insert(short_macro.clone(), owner.clone()) {
+                            panic!(
+                                "{}: vtable C macro `{}` for `{}` collides with `{}`; set `prefix = \"...\"` on #[vtable]",
+                                def.filename, short_macro, owner, prev
+                            );
+                        }
+                    }
+
+                    let raw_field = crate::rust_gen::RustGen::rust_ident(&func.name);
+                    assert!(
+                        rust_fields.insert(raw_field.clone()),
+                        "{}: vtable api `{}` generates duplicate raw Rust field `{}`",
+                        def.filename,
+                        api.name,
+                        raw_field
+                    );
+
+                    if func.func_type != FunctionType::Manual && !func.is_c_only {
+                        let has_shorthand = func.name.ends_with("_impl")
+                            && crate::c_gen::convenience_config_arg(func)
+                                .is_some_and(|cfg| cfg.has_default);
+                        if has_shorthand {
+                            let base = func.name.strip_suffix("_impl").unwrap();
+                            let short = crate::rust_gen::RustGen::rust_ident(base);
+                            let with_name =
+                                crate::rust_gen::RustGen::rust_ident(&format!("{}_with", base));
+                            assert!(
+                                rust_methods.insert(short.clone()),
+                                "{}: vtable api `{}` generates duplicate Rust method `{}`",
+                                def.filename,
+                                api.name,
+                                short
+                            );
+                            assert!(
+                                rust_methods.insert(with_name.clone()),
+                                "{}: vtable api `{}` generates duplicate Rust method `{}`",
+                                def.filename,
+                                api.name,
+                                with_name
+                            );
+                        } else {
+                            let method = crate::rust_gen::RustGen::rust_ident(
+                                func.name.strip_suffix("_impl").unwrap_or(&func.name),
+                            );
+                            assert!(
+                                rust_methods.insert(method.clone()),
+                                "{}: vtable api `{}` generates duplicate Rust method `{}`",
+                                def.filename,
+                                api.name,
+                                method
+                            );
+                        }
+                    }
+                }
+
+                for func in &api.functions {
+                    if func.is_scope_end {
+                        assert!(
+                            paired_ends.contains(func.name.as_str()),
+                            "{}: vtable api `{}` [scope_end] slot `{}` has no matching [scope_begin] slot",
+                            def.filename, api.name, func.name
+                        );
                     }
                 }
             }
@@ -3516,6 +4001,315 @@ mod tests {
         resolved(
             "#[attributes(bitflags)]\nenum F { [reserved] A = 1, B = 2, }",
             "f.def",
+        );
+    }
+
+    #[test]
+    fn vtable_attribute_parses_service_name_and_optional_prefix() {
+        let def = resolved(
+            "#[vtable(\"flowi.ui.v1\")]\n\
+             api UiV1 { text(label: String) }\n\
+             #[vtable(\"flowi.canvas.v1\", prefix = \"fl_canvas\")]\n\
+             api CanvasV1 { rect(x: f32, y: f32) }",
+            "ui_v1.def",
+        );
+        assert_eq!(
+            def.apis[0].vtable,
+            Some(VtableSpec {
+                service_name: "flowi.ui.v1".to_owned(),
+                macro_prefix: None,
+            })
+        );
+        assert_eq!(
+            def.apis[1].vtable,
+            Some(VtableSpec {
+                service_name: "flowi.canvas.v1".to_owned(),
+                macro_prefix: Some("fl_canvas".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot combine #[vtable(...)] with #[attributes(service)]")]
+    fn vtable_rejects_service_attribute() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\n#[attributes(service)]\napi UiV1 { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot use C varargs")]
+    fn vtable_rejects_varargs() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { log(fmt: *const char, ...) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support #[frame_context]")]
+    fn vtable_rejects_frame_context() {
+        resolved(
+            "#[frame_context]\n#[vtable(\"flowi.ui.v1\")]\napi UiV1 { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support [status]")]
+    fn vtable_rejects_status_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [status] check() -> i32 }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support [transfer]")]
+    fn vtable_rejects_transfer_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [transfer] make() -> *void }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot use #[attributes(Mirror)]")]
+    fn vtable_rejects_mirror_config_arg() {
+        resolved(
+            "#[attributes(Mirror)]\nstruct BtnConfig { label: String }\n\
+             #[vtable(\"flowi.ui.v1\")]\napi UiV1 { button(cfg: BtnConfig) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be named `ctx`")]
+    fn vtable_rejects_ctx_slot() {
+        resolved("#[vtable(\"flowi.ui.v1\")]\napi UiV1 { ctx() }", "bad.def");
+    }
+
+    #[test]
+    #[should_panic(expected = "parameter cannot be named `ctx`")]
+    fn vtable_rejects_ctx_param() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { draw(ctx: f32) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is a C keyword")]
+    fn vtable_rejects_c_keyword_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { default() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no matching 0-arg void [scope_end]")]
+    fn vtable_rejects_unpaired_scope_begin() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [scope_begin] begin_row() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no matching [scope_begin]")]
+    fn vtable_rejects_unpaired_scope_end() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [scope_end] end_row() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with")]
+    fn vtable_rejects_colliding_c_macros() {
+        resolved(
+            "#[vtable(\"flowi.a.v1\")]\napi A { rect() }\n\
+             #[vtable(\"flowi.b.v1\")]\napi B { rect() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "expected vtable_service_id")]
+    fn vtable_rejects_spaces_in_service_name() {
+        resolved(
+            "#[vtable(\" flowi.ui.v1 \")]\napi UiV1 { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support [frame]")]
+    fn vtable_rejects_frame_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [frame] ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support [drop]")]
+    fn vtable_rejects_drop_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [drop] destroy(h: *void) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support [retained]")]
+    fn vtable_rejects_retained_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [retained] pin(x: *const u32) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot use a string array")]
+    fn vtable_rejects_string_array_arg() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { tabs(items: [*const String]) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support bool+out-param Option lowering")]
+    fn vtable_rejects_bool_out_param_option_shape() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { try_get(out: *u32) -> bool }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "generates duplicate Rust method `from_raw`")]
+    fn vtable_rejects_inherent_method_name_collision() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { from_raw() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "generates duplicate scope guard `UiV1RowScope`")]
+    fn vtable_rejects_duplicate_scope_guard_names() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 {\n\
+                 [scope_begin] begin_row()\n\
+                 [scope_end] end_row()\n\
+                 [scope_begin] push_row()\n\
+                 [scope_end] pop_row()\n\
+             }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with")]
+    fn vtable_rejects_macro_collision_with_direct_api() {
+        resolved(
+            "api Direct { ping() }\n\
+             #[vtable(\"flowi.ui.v1\")]\napi UiV1 { direct_ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is a C keyword")]
+    fn vtable_rejects_assert_macro_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { assert() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is a C keyword")]
+    fn vtable_rejects_c11_and_cpp_keywords_and_null() {
+        for bad in ["_Bool", "class", "NULL"] {
+            let result = std::panic::catch_unwind(|| {
+                resolved(
+                    &format!("#[vtable(\"flowi.ui.v1\")]\napi UiV1 {{ {}() }}", bad),
+                    "bad.def",
+                );
+            });
+            assert!(result.is_err(), "expected `{bad}` to be rejected");
+        }
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { _Bool() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with generated vtable receiver")]
+    fn vtable_rejects_reserved_receiver_param_names() {
+        let r = std::panic::catch_unwind(|| {
+            resolved(
+                "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { ping(vtable__: u32) }",
+                "bad.def",
+            );
+        });
+        assert!(r.is_err(), "expected `vtable__` param to be rejected");
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { ping(_fl_vtable__: u32) }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with struct `UiV1`")]
+    fn vtable_rejects_api_name_colliding_with_struct() {
+        resolved(
+            "struct UiV1 { x: u32 }\n#[vtable(\"flowi.ui.v1\")]\napi UiV1 { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "vtable C helper `fl_foo_call_bar`")]
+    fn vtable_rejects_helper_collision_with_direct_api() {
+        resolved(
+            "api FooCall { bar() }\n#[vtable(\"flowi.foo.v1\", prefix = \"fl_foo\")]\napi Foo { bar() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "generates duplicate raw Rust field `self_`")]
+    fn vtable_rejects_normalized_rust_ident_collision() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { self()\n self_() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with api `UiV1`")]
+    fn vtable_rejects_api_name_colliding_with_direct_api() {
+        resolved(
+            "api UiV1 { ping() }\n#[vtable(\"flowi.ui.v1\")]\napi UiV1 { pong() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with")]
+    fn vtable_rejects_collision_with_direct_typed_call_macro() {
+        resolved(
+            "struct BarConfig { x: u32 }\n\
+             api Foo { bar(cfg: BarConfig) }\n\
+             #[vtable(\"flowi.svc.v1\")]\napi Svc { foo_bar_impl() }",
+            "bad.def",
         );
     }
 }

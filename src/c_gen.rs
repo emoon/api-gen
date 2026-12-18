@@ -10,7 +10,7 @@
 
 use crate::api_parser::*;
 use crate::naming::Naming;
-use heck::ToSnakeCase;
+use heck::{ToShoutySnakeCase, ToSnakeCase};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::Write;
@@ -66,10 +66,12 @@ impl Cgen {
             Some(registry) => Self::pinned_layouts(api_def, registry, naming),
             None => Vec::new(),
         };
+        let has_vtable_pins =
+            layout_asserts.is_some() && api_def.apis.iter().any(|a| a.vtable.is_some());
         let mut includes: Vec<String> = Vec::new();
         // The layout pins spell static_assert (C11 <assert.h>, a keyword in
         // C++11) and offsetof (<stddef.h>).
-        if !pinned.is_empty() {
+        if !pinned.is_empty() || has_vtable_pins {
             includes.push("#include <assert.h>".to_owned());
         }
         if Self::header_needs_stdbool(api_def) {
@@ -78,7 +80,7 @@ impl Cgen {
         if Self::header_needs_stdint(api_def) {
             includes.push("#include <stdint.h>".to_owned());
         }
-        if Self::header_needs_stddef(api_def) || !pinned.is_empty() {
+        if Self::header_needs_stddef(api_def) || !pinned.is_empty() || has_vtable_pins {
             includes.push("#include <stddef.h>".to_owned());
         }
         if Self::header_needs_string(api_def) {
@@ -89,9 +91,10 @@ impl Cgen {
         }
         includes.extend(Self::header_dep_includes(api_def, type_loc, include_prefix));
         includes.extend(Self::mod_includes(api_def, include_prefix));
-        // An api block's prototypes carry the profile's export-annotation macro
-        // (FL_API / RP_API), so pull in the header that defines it.
-        if api_def.has_apis() {
+        // A direct-link api block's prototypes carry the profile's export-annotation
+        // macro (FL_API / RP_API), so pull in the header that defines it. Pure
+        // `#[vtable]` headers emit function-pointer structs with no exported symbols.
+        if api_def.apis.iter().any(|a| a.vtable.is_none()) {
             let api_header = naming.c_api_header();
             let fl_api_include = match include_prefix {
                 Some(prefix) => format!("#include <{}/{}>", prefix, api_header),
@@ -127,7 +130,11 @@ impl Cgen {
 
         // After the domain's own types, so the signatures can name them.
         for api in &api_def.apis {
-            Self::generate_api_decls(&mut f, api, naming)?;
+            if let Some(spec) = &api.vtable {
+                Self::generate_vtable_decls(&mut f, api, spec, naming, layout_asserts.is_some())?;
+            } else {
+                Self::generate_api_decls(&mut f, api, naming)?;
+            }
         }
 
         if extern_c {
@@ -766,6 +773,176 @@ impl Cgen {
         writeln!(f)
     }
 
+    fn generate_vtable_decls<W: Write>(
+        f: &mut W,
+        api: &Api,
+        spec: &VtableSpec,
+        naming: &Naming,
+        emit_layout_pins: bool,
+    ) -> io::Result<()> {
+        let struct_name = naming.c_type(&api.name);
+        let const_name = format!("{}_SERVICE_NAME", struct_name.to_shouty_snake_case());
+        let inline_stem = format!("{}_call", struct_name.to_snake_case());
+
+        writeln!(f, "#define {} \"{}\"", const_name, spec.service_name)?;
+        writeln!(f)?;
+
+        Self::write_comment(f, &api.doc_comments, 0)?;
+        writeln!(
+            f,
+            "// Host contract: every function pointer in {} must be non-NULL, every slot must",
+            struct_name
+        )?;
+        writeln!(
+            f,
+            "// finish reading or copy borrowed String/pointer arguments before returning, and"
+        )?;
+        writeln!(
+            f,
+            "// every slot must return ABI-valid values (valid bools and in-range enum discriminants)."
+        )?;
+        writeln!(f, "typedef struct {} {{", struct_name)?;
+        writeln!(f, "    void* ctx;")?;
+        for func in &api.functions {
+            Self::write_comment(f, &func.doc_comments, 4)?;
+            let params = Self::c_api_params(func, naming);
+            let full_params = if params == "void" {
+                "void* ctx".to_owned()
+            } else {
+                format!("void* ctx, {}", params)
+            };
+            writeln!(
+                f,
+                "    {} (*{})({});",
+                Self::c_return_type(func, naming),
+                func.name,
+                full_params
+            )?;
+        }
+        writeln!(f, "}} {};", struct_name)?;
+        writeln!(f)?;
+
+        if emit_layout_pins {
+            let ptr_size = crate::layout::POINTER_SIZE;
+            let total_size = (1 + api.functions.len()) * ptr_size;
+            writeln!(
+                f,
+                "static_assert(sizeof({}) == {}, \"{} size drift\");",
+                struct_name, total_size, struct_name
+            )?;
+            writeln!(
+                f,
+                "static_assert(offsetof({}, ctx) == 0, \"{}.ctx offset drift\");",
+                struct_name, struct_name
+            )?;
+            for (idx, func) in api.functions.iter().enumerate() {
+                writeln!(
+                    f,
+                    "static_assert(offsetof({}, {}) == {}, \"{}.{} offset drift\");",
+                    struct_name,
+                    func.name,
+                    (idx + 1) * ptr_size,
+                    struct_name,
+                    func.name
+                )?;
+            }
+            writeln!(f)?;
+        }
+
+        let prefix = spec
+            .macro_prefix
+            .as_deref()
+            .unwrap_or(naming.func_prefix.as_ref());
+        for func in &api.functions {
+            let ret_ty = Self::c_return_type(func, naming);
+            let helper_name = format!("{}_{}", inline_stem, func.name);
+            let params = Self::c_api_params(func, naming);
+            let inline_params = if params == "void" {
+                format!("const {}* _fl_vtable__", struct_name)
+            } else {
+                format!("const {}* _fl_vtable__, {}", struct_name, params)
+            };
+            let forward_tokens = Self::c_macro_arg_tokens(
+                func.function_args
+                    .iter()
+                    .filter(|arg| arg.vtype != VariableType::SelfType),
+                false,
+            );
+            let ret_kw = if ret_ty == "void" { "" } else { "return " };
+            if forward_tokens.is_empty() {
+                writeln!(
+                    f,
+                    "static inline {} {}({}) {{ {}_fl_vtable__->{}(_fl_vtable__->ctx); }}",
+                    ret_ty, helper_name, inline_params, ret_kw, func.name
+                )?;
+            } else {
+                writeln!(
+                    f,
+                    "static inline {} {}({}) {{ {}_fl_vtable__->{}(_fl_vtable__->ctx, {}); }}",
+                    ret_ty,
+                    helper_name,
+                    inline_params,
+                    ret_kw,
+                    func.name,
+                    forward_tokens.join(", ")
+                )?;
+            }
+
+            let macro_name = format!("{}_{}", prefix, func.name);
+            let macro_tokens = Self::c_macro_arg_tokens(
+                func.function_args
+                    .iter()
+                    .filter(|arg| arg.vtype != VariableType::SelfType),
+                true,
+            );
+            if macro_tokens.is_empty() {
+                writeln!(
+                    f,
+                    "#define {}(_fl_vtable__) {}((_fl_vtable__))",
+                    macro_name, helper_name
+                )?;
+            } else {
+                let args = macro_tokens.join(", ");
+                writeln!(
+                    f,
+                    "#define {}(_fl_vtable__, {}) {}((_fl_vtable__), {})",
+                    macro_name, args, helper_name, args
+                )?;
+            }
+
+            if has_vtable_convenience_macro(api, func) {
+                let short_name = format!("{}_{}", prefix, func.name.strip_suffix("_impl").unwrap());
+                let cfg = convenience_config_arg(func)
+                    .expect("has_vtable_convenience_macro guarantees a trailing config arg");
+                let leading: Vec<&Variable> = func
+                    .function_args
+                    .iter()
+                    .filter(|a| a.vtype != VariableType::SelfType)
+                    .filter(|a| !std::ptr::eq(*a, cfg))
+                    .collect();
+                let leading_tokens = Self::c_macro_arg_tokens(leading.into_iter(), true);
+                let cfg_expr = format!("({}) {{ __VA_ARGS__ }}", Self::c_value_type(cfg, naming));
+                if leading_tokens.is_empty() {
+                    writeln!(
+                        f,
+                        "#define {}(_fl_vtable__, ...) {}((_fl_vtable__), {})",
+                        short_name, helper_name, cfg_expr
+                    )?;
+                } else {
+                    let lead = leading_tokens.join(", ");
+                    writeln!(
+                        f,
+                        "#define {}(_fl_vtable__, {}, ...) {}((_fl_vtable__), {}, {})",
+                        short_name, lead, helper_name, lead, cfg_expr
+                    )?;
+                }
+            }
+        }
+        writeln!(f)?;
+
+        Ok(())
+    }
+
     /// Emit an `api <Domain>` block's declarations into the typedef header: the
     /// direct `fl_<domain>_<fn>(...)` function prototypes. _impl config slots also
     /// get their lowercase convenience macro.
@@ -1008,8 +1185,37 @@ const CONFIG_TYPE_SUFFIX: &str = "Config";
 
 /// Whether an api slot gets a designated-initializer convenience macro. A
 /// `#[attributes(service)]` block and a `[scope_end]` slot never do.
-fn has_convenience_macro(api: &Api, func: &Function) -> bool {
+pub(crate) fn has_convenience_macro(api: &Api, func: &Function) -> bool {
     !api.is_service && !func.is_scope_end && convenience_config_arg(func).is_some()
+}
+
+pub(crate) fn direct_typed_macro_name(api: &Api, func: &Function) -> Option<String> {
+    if has_convenience_macro(api, func) && !func.c_name.ends_with("_impl") {
+        Some(Cgen::typed_call_macro_name(func))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn has_vtable_convenience_macro(api: &Api, func: &Function) -> bool {
+    has_convenience_macro(api, func) && func.name.ends_with("_impl")
+}
+
+pub(crate) fn vtable_c_call_name(
+    api: &Api,
+    spec: &VtableSpec,
+    func: &Function,
+    naming: &Naming,
+) -> String {
+    let prefix = spec
+        .macro_prefix
+        .as_deref()
+        .unwrap_or(naming.func_prefix.as_ref());
+    if has_vtable_convenience_macro(api, func) {
+        format!("{}_{}", prefix, func.name.strip_suffix("_impl").unwrap())
+    } else {
+        format!("{}_{}", prefix, func.name)
+    }
 }
 
 /// The name a C caller writes to call an api slot: the convenience macro when the
@@ -1028,7 +1234,7 @@ pub(crate) fn c_call_name(api: &Api, func: &Function) -> String {
 /// VariableType::Regular, not a pointer, and not an array. A
 /// `callback <Name>` arg is a named type too but a function-pointer typedef, not
 /// designated-initializable, so it is excluded explicitly via is_callback.
-fn convenience_config_arg(func: &Function) -> Option<&Variable> {
+pub(crate) fn convenience_config_arg(func: &Function) -> Option<&Variable> {
     let last = func
         .function_args
         .iter()
@@ -2971,5 +3177,200 @@ mod tests {
             compile_tu(cc, "labelled_enum", &tu),
             "the lookups compile: {tu}"
         );
+    }
+
+    #[test]
+    fn vtable_emits_struct_layout_pins_and_call_macros_that_compile() {
+        let def = parse_one(
+            "struct Signal { clicked: bool }\n\
+             struct WidgetConfig { id: u32 }\n\
+             #[vtable(\"flowi.ui.v1\")]\n\
+             api UiV1 {\n\
+                 button_impl(label: String, config: WidgetConfig) -> Signal\n\
+                 text(text: String)\n\
+                 ping(api: u32)\n\
+                 [scope_begin] begin_row()\n\
+                 [scope_end] end_row()\n\
+             }\n\
+             #[vtable(\"flowi.canvas.v1\", prefix = \"fl_canvas\")]\n\
+             api CanvasV1 {\n\
+                 rect(x: f32, y: f32)\n\
+             }",
+            "ui_v1.def",
+        );
+
+        let dir = std::env::temp_dir().join(format!("api_gen_c_vtable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defs = [def];
+        let reg = crate::layout::TypeRegistry::build(&defs);
+        let type_loc = BTreeMap::new();
+        let doc_refs = crate::doc_refs::DocRefs::new(&defs, &crate::naming::FL);
+        Cgen::generate_header(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &type_loc,
+            &crate::naming::FL,
+            None,
+            true,
+            Some(&reg),
+            "test",
+            None,
+            &doc_refs,
+        )
+        .expect("generate vtable header");
+        let header = std::fs::read_to_string(dir.join("ui/ui_v1.h")).expect("read header");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !header.contains("fl_api.h"),
+            "pure vtable header should not include fl_api.h:\n{header}"
+        );
+        for want in [
+            "#define FL_UI_V1_SERVICE_NAME \"flowi.ui.v1\"",
+            "typedef struct FlUiV1 {",
+            "void* ctx;",
+            "FlSignal (*button_impl)(void* ctx, FlString label, FlWidgetConfig config);",
+            "void (*begin_row)(void* ctx);",
+            "static_assert(sizeof(FlUiV1) == 48, \"FlUiV1 size drift\");",
+            "static_assert(offsetof(FlUiV1, ctx) == 0, \"FlUiV1.ctx offset drift\");",
+            "static_assert(offsetof(FlUiV1, button_impl) == 8, \"FlUiV1.button_impl offset drift\");",
+            "static inline FlSignal fl_ui_v1_call_button_impl(const FlUiV1* _fl_vtable__, FlString label, FlWidgetConfig config)",
+            "#define fl_button_impl(_fl_vtable__, _fl_label, _fl_config) fl_ui_v1_call_button_impl((_fl_vtable__), _fl_label, _fl_config)",
+            "#define fl_button(_fl_vtable__, _fl_label, ...) fl_ui_v1_call_button_impl((_fl_vtable__), _fl_label, (FlWidgetConfig) { __VA_ARGS__ })",
+            "#define fl_text(_fl_vtable__, _fl_text) fl_ui_v1_call_text((_fl_vtable__), _fl_text)",
+            "#define fl_ping(_fl_vtable__, _fl_api) fl_ui_v1_call_ping((_fl_vtable__), _fl_api)",
+            "#define fl_begin_row(_fl_vtable__) fl_ui_v1_call_begin_row((_fl_vtable__))",
+            "#define fl_end_row(_fl_vtable__) fl_ui_v1_call_end_row((_fl_vtable__))",
+            "#define FL_CANVAS_V1_SERVICE_NAME \"flowi.canvas.v1\"",
+            "#define fl_canvas_rect(_fl_vtable__, _fl_x, _fl_y) fl_canvas_v1_call_rect((_fl_vtable__), _fl_x, _fl_y)",
+        ] {
+            assert!(header.contains(want), "missing `{want}` in:\n{header}");
+        }
+
+        let Some(cc) = find_cc() else {
+            eprintln!("vtable C compile test skipped: no C compiler on PATH");
+            return;
+        };
+        let header_no_str_inc = header.replace("#include \"string.h\"\n", "");
+        let tu = format!(
+            "typedef struct FlString {{ const char* data; unsigned long long length; }} FlString;\n\
+             {header_no_str_inc}\n\
+             static FlSignal my_btn(void* ctx, FlString label, FlWidgetConfig cfg) {{\n\
+                 (void)ctx; (void)label; return (FlSignal){{ .clicked = cfg.id == 7 }};\n\
+             }}\n\
+             static void my_text(void* ctx, FlString t) {{ (void)ctx; (void)t; }}\n\
+             static void my_ping(void* ctx, uint32_t api) {{ (void)ctx; (void)api; }}\n\
+             static void my_begin(void* ctx) {{ (void)ctx; }}\n\
+             static void my_end(void* ctx) {{ (void)ctx; }}\n\
+             static void my_rect(void* ctx, float x, float y) {{ (void)ctx; (void)x; (void)y; }}\n\
+             static int g_evals = 0;\n\
+             static FlUiV1 g_ui = {{ .ctx = NULL, .button_impl = my_btn, .text = my_text, .ping = my_ping, .begin_row = my_begin, .end_row = my_end }};\n\
+             static const FlUiV1* next_ui(void) {{ g_evals++; return &g_ui; }}\n\
+             int probe(void) {{\n\
+                 FlCanvasV1 cv = {{ .ctx = NULL, .rect = my_rect }};\n\
+                 FlString s = {{ \"ok\", 2 }};\n\
+                 fl_begin_row(next_ui());\n\
+                 FlSignal sig = fl_button(next_ui(), s, .id = 7);\n\
+                 fl_text(next_ui(), s);\n\
+                 fl_ping(next_ui(), 1);\n\
+                 fl_end_row(next_ui());\n\
+                 fl_canvas_rect(&cv, 1.0f, 2.0f);\n\
+                 return (sig.clicked && g_evals == 5) ? 1 : 0;\n\
+             }}\n"
+        );
+        assert!(
+            compile_tu(cc, "service_vtable", &tu),
+            "vtable C TU failed:\n{tu}"
+        );
+    }
+
+    #[test]
+    fn pure_vtable_header_gates_layout_assert_includes_and_mixed_keeps_fl_api() {
+        let pure = parse_one(
+            "#[vtable(\"flowi.ping.v1\")]\napi PingV1 { ping() }",
+            "ping_v1.def",
+        );
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_c_vtable_pure_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defs = [pure];
+        let reg = crate::layout::TypeRegistry::build(&defs);
+        let type_loc = BTreeMap::new();
+        let doc_refs = crate::doc_refs::DocRefs::new(&defs, &crate::naming::FL);
+
+        // With layout_asserts = Some(&reg): pure vtable header (zero structs) still pulls <assert.h> + <stddef.h>.
+        Cgen::generate_header(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &type_loc,
+            &crate::naming::FL,
+            None,
+            true,
+            Some(&reg),
+            "test",
+            None,
+            &doc_refs,
+        )
+        .expect("generate pinned pure vtable");
+        let pinned_hdr = std::fs::read_to_string(dir.join("ui/ping_v1.h")).expect("read");
+        assert!(pinned_hdr.contains("#include <assert.h>"), "{pinned_hdr}");
+        assert!(pinned_hdr.contains("#include <stddef.h>"), "{pinned_hdr}");
+        assert!(
+            pinned_hdr.contains("static_assert(sizeof(FlPingV1) == 16"),
+            "{pinned_hdr}"
+        );
+        assert!(!pinned_hdr.contains("fl_api.h"), "{pinned_hdr}");
+        if let Some(cc) = find_cc() {
+            assert!(
+                compile_tu(cc, "pure_vtable_pinned", &pinned_hdr),
+                "pure vtable pinned header failed:\n{pinned_hdr}"
+            );
+        }
+
+        // With layout_asserts = None: no <assert.h>, no static_assert.
+        Cgen::generate_header(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &type_loc,
+            &crate::naming::FL,
+            None,
+            true,
+            None,
+            "test",
+            None,
+            &doc_refs,
+        )
+        .expect("generate unpinned pure vtable");
+        let unpinned_hdr = std::fs::read_to_string(dir.join("ui/ping_v1.h")).expect("read");
+        assert!(
+            !unpinned_hdr.contains("#include <assert.h>"),
+            "{unpinned_hdr}"
+        );
+        assert!(!unpinned_hdr.contains("static_assert"), "{unpinned_hdr}");
+
+        // Mixed vtable + direct api keeps fl_api.h.
+        let mixed = parse_one(
+            "#[vtable(\"flowi.ping.v1\")]\napi PingV1 { ping() }\n\
+             api Direct { pong() }",
+            "mixed.def",
+        );
+        let mdefs = [mixed];
+        let mrefs = crate::doc_refs::DocRefs::new(&mdefs, &crate::naming::FL);
+        Cgen::generate_header(
+            dir.to_str().unwrap(),
+            &mdefs[0],
+            &type_loc,
+            &crate::naming::FL,
+            None,
+            true,
+            None,
+            "test",
+            None,
+            &mrefs,
+        )
+        .expect("generate mixed header");
+        let mixed_hdr = std::fs::read_to_string(dir.join("ui/mixed.h")).expect("read");
+        assert!(mixed_hdr.contains("fl_api.h"), "{mixed_hdr}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

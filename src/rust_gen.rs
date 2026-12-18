@@ -12,7 +12,7 @@ use crate::layout::TypeRegistry;
 use crate::naming::Naming;
 use crate::pairing::PairedModel;
 use crate::read_gen;
-use heck::{ToShoutySnakeCase, ToSnakeCase};
+use heck::{ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
 use std::fs::File;
 use std::io;
 use std::io::{BufWriter, Write};
@@ -1347,13 +1347,91 @@ impl RustGen {
 
         // Emitted after the domain's data types so the signatures can name them. A
         // `#[attributes(service)]` block is no different - it declares the same
-        // extern "C" block, its slots linking the raw exported symbols.
+        // extern "C" block, its slots linking the raw exported symbols. A
+        // `#[vtable(...)]` block emits a `#[repr(C)]` function-pointer struct instead.
         for api in &api_def.apis {
-            Self::generate_api_externs(&mut f, root, api)?;
+            if let Some(spec) = &api.vtable {
+                Self::generate_vtable_struct(&mut f, root, api, spec)?;
+            } else {
+                Self::generate_api_externs(&mut f, root, api)?;
+            }
         }
 
         let source = String::from_utf8(f).expect("api_gen: raw binding output is UTF-8");
         std::fs::write(&filename, doc_refs.to_sys(&source))
+    }
+
+    fn generate_vtable_struct<W: Write>(
+        f: &mut W,
+        root: &str,
+        api: &Api,
+        spec: &VtableSpec,
+    ) -> io::Result<()> {
+        let const_stem = api.name.to_shouty_snake_case();
+        writeln!(
+            f,
+            "pub const {}_SERVICE_NAME: &str = \"{}\";",
+            const_stem, spec.service_name
+        )?;
+        writeln!(
+            f,
+            "pub const {}_SERVICE_NAME_CSTR: &core::ffi::CStr = c\"{}\";",
+            const_stem, spec.service_name
+        )?;
+        writeln!(f)?;
+
+        Self::write_comment(f, &api.doc_comments, 0)?;
+        writeln!(f, "#[repr(C)]")?;
+        writeln!(f, "#[derive(Copy, Clone)]")?;
+        writeln!(f, "pub struct {} {{", api.name)?;
+        writeln!(f, "    pub ctx: *mut core::ffi::c_void,")?;
+        for func in &api.functions {
+            let (params, ret) = Self::rust_signature(root, func);
+            let full_params = if params.is_empty() {
+                "ctx: *mut core::ffi::c_void".to_owned()
+            } else {
+                format!("ctx: *mut core::ffi::c_void, {}", params)
+            };
+            Self::write_comment(f, &func.doc_comments, 4)?;
+            writeln!(
+                f,
+                "    pub {}: unsafe extern \"C\" fn({}){},",
+                Self::rust_ident(&func.name),
+                full_params,
+                ret
+            )?;
+        }
+        writeln!(f, "}}")?;
+        writeln!(f)?;
+
+        let ptr_size = crate::layout::POINTER_SIZE;
+        let total_size = (1 + api.functions.len()) * ptr_size;
+        writeln!(f, "const _: () = {{")?;
+        writeln!(
+            f,
+            "    assert!(core::mem::size_of::<{}>() == {}, \"{} size drift\");",
+            api.name, total_size, api.name
+        )?;
+        writeln!(
+            f,
+            "    assert!(core::mem::offset_of!({}, ctx) == 0, \"{}.ctx offset drift\");",
+            api.name, api.name
+        )?;
+        for (idx, func) in api.functions.iter().enumerate() {
+            let field = Self::rust_ident(&func.name);
+            writeln!(
+                f,
+                "    assert!(core::mem::offset_of!({}, {}) == {}, \"{}.{} offset drift\");",
+                api.name,
+                field,
+                (idx + 1) * ptr_size,
+                api.name,
+                field
+            )?;
+        }
+        writeln!(f, "}};")?;
+        writeln!(f)?;
+        Ok(())
     }
 
     /// Emit an `api <Domain>` block as an extern "C" block declaring its direct
@@ -2576,6 +2654,269 @@ impl RustGen {
         Ok(())
     }
 
+    pub(crate) fn vtable_scope_guard_name(api: &Api, begin_fn: &Function) -> String {
+        let base = begin_fn
+            .name
+            .strip_suffix("_impl")
+            .unwrap_or(&begin_fn.name);
+        let stem = base
+            .strip_prefix("begin_")
+            .or_else(|| base.strip_prefix("push_"))
+            .unwrap_or("");
+        if stem.is_empty() {
+            format!("{}Scope", api.name)
+        } else {
+            format!("{}{}Scope", api.name, stem.to_upper_camel_case())
+        }
+    }
+
+    fn write_vtable_unsafe_body<W: Write>(
+        f: &mut W,
+        api_name: &str,
+        prelude: &[String],
+        tail: &str,
+    ) -> io::Result<()> {
+        writeln!(
+            f,
+            "        // SAFETY: `{}::from_raw` guarantees non-null function pointers, a valid `ctx` for `'a`, and that the host copies borrowed arguments before returning.",
+            api_name
+        )?;
+        Self::write_unsafe_body(f, prelude, tail)
+    }
+
+    fn generate_vtable_facade<W: Write>(
+        f: &mut W,
+        raw: &str,
+        api: &Api,
+        spec: &VtableSpec,
+    ) -> io::Result<()> {
+        let mut scope_pairs: Vec<(&Function, &Function, String)> = Vec::new();
+        for func in &api.functions {
+            if func.is_scope_begin {
+                if let Some(end_fn) = ApiParser::vtable_scope_end(api, func) {
+                    let guard_name = Self::vtable_scope_guard_name(api, func);
+                    scope_pairs.push((func, end_fn, guard_name));
+                }
+            }
+        }
+
+        for (_, end_fn, guard_name) in &scope_pairs {
+            let end_field = Self::rust_ident(&end_fn.name);
+            writeln!(f, "#[must_use = \"scope ends when this guard is dropped\"]")?;
+            writeln!(
+                f,
+                "pub struct {}<'a>(&'a {}::{});",
+                guard_name, raw, api.name
+            )?;
+            writeln!(f)?;
+            writeln!(f, "impl Drop for {}<'_> {{", guard_name)?;
+            writeln!(f, "    #[inline]")?;
+            writeln!(f, "    fn drop(&mut self) {{")?;
+            writeln!(
+                f,
+                "        // SAFETY: `{}::from_raw` guarantees non-null function pointers and a valid `ctx` for `'a`.",
+                api.name
+            )?;
+            writeln!(f, "        unsafe {{ (self.0.{})(self.0.ctx) }}", end_field)?;
+            writeln!(f, "    }}")?;
+            writeln!(f, "}}")?;
+            writeln!(f)?;
+        }
+
+        Self::write_comment(f, &api.doc_comments, 0)?;
+        writeln!(f, "#[derive(Copy, Clone)]")?;
+        writeln!(f, "pub struct {}<'a>(&'a {}::{});", api.name, raw, api.name)?;
+        writeln!(f)?;
+        writeln!(f, "impl<'a> {}<'a> {{", api.name)?;
+        writeln!(
+            f,
+            "    pub const SERVICE_NAME: &'static str = \"{}\";",
+            spec.service_name
+        )?;
+        writeln!(
+            f,
+            "    pub const SERVICE_NAME_CSTR: &'static core::ffi::CStr = c\"{}\";",
+            spec.service_name
+        )?;
+        writeln!(f)?;
+        writeln!(f, "    /// # Safety")?;
+        writeln!(
+            f,
+            "    /// - `raw` must point to a valid host-populated `{}` vtable whose `ctx` and",
+            api.name
+        )?;
+        writeln!(f, "    ///   function pointers remain valid for `'a`.")?;
+        writeln!(
+            f,
+            "    /// - Every function pointer slot in `raw` must be non-null."
+        )?;
+        writeln!(
+            f,
+            "    /// - Every host slot must finish reading or copy any borrowed `RawStr`, slice,"
+        )?;
+        writeln!(f, "    ///   or pointer argument before returning.")?;
+        writeln!(
+            f,
+            "    /// - Every host slot must return ABI-valid values (valid `bool`s, in-range enum"
+        )?;
+        writeln!(
+            f,
+            "    ///   discriminants, and well-formed return payloads)."
+        )?;
+        writeln!(f, "    #[inline]")?;
+        writeln!(
+            f,
+            "    pub unsafe fn from_raw(raw: &'a {}::{}) -> Self {{",
+            raw, api.name
+        )?;
+        writeln!(f, "        Self(raw)")?;
+        writeln!(f, "    }}")?;
+        writeln!(f)?;
+        writeln!(f, "    #[inline]")?;
+        writeln!(
+            f,
+            "    pub fn as_raw(&self) -> &'a {}::{} {{",
+            raw, api.name
+        )?;
+        writeln!(f, "        self.0")?;
+        writeln!(f, "    }}")?;
+
+        for func in &api.functions {
+            if !Self::facade_generates(func) {
+                continue;
+            }
+            writeln!(f)?;
+
+            let mut borrowed_func = func.clone();
+            borrowed_func.is_borrowed = true;
+
+            if func.is_scope_end {
+                if let Some((_, _, guard_name)) = scope_pairs
+                    .iter()
+                    .find(|(_, end_fn, _)| end_fn.name == func.name)
+                {
+                    let method = Self::rust_ident(Self::facade_method_name(&func.name));
+                    Self::write_comment(f, &func.doc_comments, 4)?;
+                    writeln!(f, "    #[inline]")?;
+                    writeln!(
+                        f,
+                        "    pub fn {}(&self, scope: {}<'_>) {{",
+                        method, guard_name
+                    )?;
+                    writeln!(f, "        drop(scope);")?;
+                    writeln!(f, "    }}")?;
+                    continue;
+                }
+            }
+
+            let slot_field = Self::rust_ident(&func.name);
+            let (params, ffi, prelude, pre) = Self::facade_args(raw, &borrowed_func, None, None);
+            let mut full_params = vec!["&self".to_owned()];
+            full_params.extend(params.iter().cloned());
+            let full_params_str = full_params.join(", ");
+
+            let mut full_ffi = vec!["self.0.ctx".to_owned()];
+            full_ffi.extend(ffi.iter().cloned());
+            let call = format!("(self.0.{})({})", slot_field, full_ffi.join(", "));
+
+            if func.is_scope_begin {
+                if let Some((_, _, guard_name)) = scope_pairs
+                    .iter()
+                    .find(|(begin_fn, _, _)| begin_fn.name == func.name)
+                {
+                    let method = Self::rust_ident(Self::facade_method_name(&func.name));
+                    let (ret_ty, tail) = Self::facade_call_expr(raw, &borrowed_func, call);
+                    let guard_expr = format!("{}(self.0)", guard_name);
+                    let (final_ret, final_tail) = match ret_ty {
+                        None => (
+                            format!("{}<'a>", guard_name),
+                            format!("{}; {}", tail, guard_expr),
+                        ),
+                        Some(ty) => (
+                            format!("({}, {}<'a>)", ty, guard_name),
+                            format!("let value = {{ {} }}; (value, {})", tail, guard_expr),
+                        ),
+                    };
+                    Self::write_comment(f, &func.doc_comments, 4)?;
+                    Self::write_facade_method(
+                        f,
+                        None,
+                        &pre,
+                        &method,
+                        &full_params_str,
+                        Some(&final_ret),
+                        |f| Self::write_vtable_unsafe_body(f, &api.name, &prelude, &final_tail),
+                    )?;
+                    continue;
+                }
+            }
+
+            let has_default_shorthand = func.name.ends_with("_impl")
+                && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| cfg.has_default);
+
+            let (ret_ty, tail) = Self::facade_call_expr(raw, &borrowed_func, call);
+            if has_default_shorthand {
+                let short_name = func.name.strip_suffix("_impl").unwrap();
+                let with_name = format!("{}_with", short_name);
+
+                let leading_params = &params[..params.len() - 1];
+                let mut short_params = vec!["&self".to_owned()];
+                short_params.extend(leading_params.iter().cloned());
+                let leading_arg_names: Vec<String> = leading_params
+                    .iter()
+                    .map(|p| p.split(':').next().unwrap().trim().to_owned())
+                    .collect();
+                let mut forward_args = leading_arg_names;
+                forward_args.push("Default::default()".to_owned());
+
+                Self::write_comment(f, &func.doc_comments, 4)?;
+                Self::write_facade_method(
+                    f,
+                    None,
+                    &[],
+                    &Self::rust_ident(short_name),
+                    &short_params.join(", "),
+                    ret_ty.as_deref(),
+                    |f| {
+                        writeln!(
+                            f,
+                            "        self.{}({})",
+                            Self::rust_ident(&with_name),
+                            forward_args.join(", ")
+                        )
+                    },
+                )?;
+                writeln!(f)?;
+                Self::write_comment(f, &func.doc_comments, 4)?;
+                Self::write_facade_method(
+                    f,
+                    None,
+                    &pre,
+                    &Self::rust_ident(&with_name),
+                    &full_params_str,
+                    ret_ty.as_deref(),
+                    |f| Self::write_vtable_unsafe_body(f, &api.name, &prelude, &tail),
+                )?;
+            } else {
+                let method = Self::rust_ident(Self::facade_method_name(&func.name));
+                Self::write_comment(f, &func.doc_comments, 4)?;
+                Self::write_facade_method(
+                    f,
+                    None,
+                    &pre,
+                    &method,
+                    &full_params_str,
+                    ret_ty.as_deref(),
+                    |f| Self::write_vtable_unsafe_body(f, &api.name, &prelude, &tail),
+                )?;
+            }
+        }
+
+        writeln!(f, "}}")?;
+        writeln!(f)?;
+        Ok(())
+    }
+
     /// Emit the ergonomic façade module for one def: per api block, either an
     /// RAII opaque-handle struct (a `[drop]` slot is present) or a `pub struct
     /// <Domain>;` + `impl <Domain>` of free-function forwarders (with a
@@ -2619,6 +2960,10 @@ impl RustGen {
 
         for api in &api_def.apis {
             if api.is_service {
+                continue;
+            }
+            if let Some(spec) = &api.vtable {
+                Self::generate_vtable_facade(f, raw, api, spec)?;
                 continue;
             }
             let transfer_pairs = Self::validate_transfer_api(api)
@@ -2705,7 +3050,23 @@ impl RustGen {
         let body = doc_refs.to_rust(&body);
         let filename = format!("{}/{}.rs", fl_ui_gen_dir, api_def.base_filename);
         let mut out = BufWriter::new(File::create(&filename)?);
-        write!(out, "{}{}", Self::generated_header(&body, script), body)?;
+        let pure_vtable = !api_def.apis.is_empty()
+            && api_def.apis.iter().all(|a| a.vtable.is_some())
+            && !api_def.structs.iter().any(|s| s.is_mirror());
+        let header = if pure_vtable && body.contains("unsafe {") {
+            format!(
+                "{}\n//! SAFETY: the unsafe blocks below forward through a host-populated service\n\
+                 //! vtable validated by `from_raw`'s safety contract; each call site documents\n\
+                 //! its invariants.\n\
+                 #![allow(clippy::undocumented_unsafe_blocks)]\n\n",
+                crate::emit_util::header(script)
+            )
+        } else if pure_vtable {
+            format!("{}\n", crate::emit_util::header(script))
+        } else {
+            Self::generated_header(&body, script)
+        };
+        write!(out, "{}{}", header, body)?;
         Ok(true)
     }
 
@@ -2998,7 +3359,7 @@ impl RustGen {
 
     /// Whether a slot maps to `Option<T>`: a bool return plus a trailing `*mut T`
     /// out-param, and no `[status]` (which would make it a Result) / `[transfer]`.
-    fn is_option_shape(func: &Function) -> bool {
+    pub(crate) fn is_option_shape(func: &Function) -> bool {
         !func.is_status
             && !func.is_transfer
             && func
@@ -7810,5 +8171,176 @@ pub(crate) mod tests {
         let default = emit_to_temp("facade_raw_default", &def, true, "flowi_sys");
         assert!(default.contains("flowi_sys::fl_gadget_poke("), "{default}");
         assert!(!default.contains("crate::sys"), "{default}");
+    }
+
+    #[test]
+    fn vtable_raw_and_facade_compile_and_run_cleanly() {
+        let def = parse_one(
+            "#[attributes(Default)]\n\
+             struct WidgetConfig { id: u32 }\n\
+             struct PlainConfig { step: f32 }\n\
+             struct Signal { clicked: bool }\n\
+             #[vtable(\"flowi.ui.v1\")]\n\
+             api UiV1 {\n\
+                 button_impl(label: String, config: WidgetConfig) -> Signal\n\
+                 slider_impl(value: f32, config: PlainConfig) -> bool\n\
+                 text(text: String)\n\
+                 [scope_begin] begin_row()\n\
+                 [scope_end] end_row()\n\
+                 [scope_begin] begin_panel() -> bool\n\
+                 [scope_end] end_panel()\n\
+             }",
+            "ui_v1.def",
+        );
+
+        let raw_rs = emit_to_temp("vtable_raw", &def, false, "crate::sys");
+        let facade_rs = emit_to_temp("vtable_facade", &def, true, "crate::sys");
+
+        for want in [
+            "pub const UI_V1_SERVICE_NAME: &str = \"flowi.ui.v1\";",
+            "pub const UI_V1_SERVICE_NAME_CSTR: &core::ffi::CStr = c\"flowi.ui.v1\";",
+            "pub struct UiV1 {",
+            "pub ctx: *mut core::ffi::c_void,",
+            "assert!(core::mem::size_of::<UiV1>() == 64, \"UiV1 size drift\");",
+            "assert!(core::mem::offset_of!(UiV1, button_impl) == 8, \"UiV1.button_impl offset drift\");",
+        ] {
+            assert!(raw_rs.contains(want), "missing `{want}` in raw:\n{raw_rs}");
+        }
+        assert!(
+            !facade_rs.contains("exported C symbol of the linked library"),
+            "pure vtable facade should not carry direct-link safety banner:\n{facade_rs}"
+        );
+        for want in [
+            "pub struct UiV1RowScope<'a>(&'a crate::sys::UiV1);",
+            "pub struct UiV1PanelScope<'a>(&'a crate::sys::UiV1);",
+            "pub struct UiV1<'a>(&'a crate::sys::UiV1);",
+            "pub fn button(&self, label: impl AsRef<str>) -> crate::sys::Signal",
+            "pub fn button_with(&self, label: impl AsRef<str>, config: crate::sys::WidgetConfig) -> crate::sys::Signal",
+            "pub fn slider(&self, value: f32, config: crate::sys::PlainConfig) -> bool",
+            "pub fn text(&self, text: impl AsRef<str>)",
+            "pub fn begin_row(&self) -> UiV1RowScope<'a>",
+            "pub fn end_row(&self, scope: UiV1RowScope<'_>)",
+            "pub fn begin_panel(&self) -> (bool, UiV1PanelScope<'a>)",
+            "pub fn end_panel(&self, scope: UiV1PanelScope<'_>)",
+            "// SAFETY: `UiV1::from_raw` guarantees",
+            "crate::sys::RawStr::borrow(",
+        ] {
+            assert!(
+                facade_rs.contains(want),
+                "missing `{want}` in facade:\n{facade_rs}"
+            );
+        }
+        assert!(
+            !facade_rs.contains("fn slider_with("),
+            "PlainConfig has no Default, so no slider_with shorthand should be emitted:\n{facade_rs}"
+        );
+
+        let Some(rustc) = find_rustc() else {
+            eprintln!("vtable Rust compile test skipped: no rustc on PATH");
+            return;
+        };
+
+        let harness = format!(
+            "#![allow(dead_code)]\n\
+             pub mod sys {{\n\
+                 #[repr(C)]\n\
+                 #[derive(Copy, Clone)]\n\
+                 pub struct RawStr {{ pub data: *const core::ffi::c_char, pub len: usize }}\n\
+                 impl RawStr {{\n\
+                     pub fn borrow(s: &str) -> Self {{ Self {{ data: s.as_ptr() as *const core::ffi::c_char, len: s.len() }} }}\n\
+                 }}\n\
+                 {raw_rs}\n\
+             }}\n\
+             pub mod facade {{\n\
+                 {facade_rs}\n\
+             }}\n\
+             struct MockCtx {{ clicks: u32, texts: u32, rows_begun: u32, rows_ended: u32, panels_ended: u32, last_id: u32 }}\n\
+             unsafe extern \"C\" fn mock_button(ctx: *mut core::ffi::c_void, label: sys::RawStr, cfg: sys::WidgetConfig) -> sys::Signal {{\n\
+                 let c = &mut *(ctx as *mut MockCtx);\n\
+                 c.clicks += 1;\n\
+                 c.last_id = cfg.id;\n\
+                 sys::Signal {{ clicked: label.len > 0 }}\n\
+             }}\n\
+             unsafe extern \"C\" fn mock_slider(_ctx: *mut core::ffi::c_void, value: f32, cfg: sys::PlainConfig) -> bool {{\n\
+                 value > cfg.step\n\
+             }}\n\
+             unsafe extern \"C\" fn mock_text(ctx: *mut core::ffi::c_void, _text: sys::RawStr) {{\n\
+                 (*(ctx as *mut MockCtx)).texts += 1;\n\
+             }}\n\
+             unsafe extern \"C\" fn mock_begin_row(ctx: *mut core::ffi::c_void) {{\n\
+                 (*(ctx as *mut MockCtx)).rows_begun += 1;\n\
+             }}\n\
+             unsafe extern \"C\" fn mock_end_row(ctx: *mut core::ffi::c_void) {{\n\
+                 (*(ctx as *mut MockCtx)).rows_ended += 1;\n\
+             }}\n\
+             unsafe extern \"C\" fn mock_begin_panel(_ctx: *mut core::ffi::c_void) -> bool {{ true }}\n\
+             unsafe extern \"C\" fn mock_end_panel(ctx: *mut core::ffi::c_void) {{\n\
+                 (*(ctx as *mut MockCtx)).panels_ended += 1;\n\
+             }}\n\
+             fn main() {{\n\
+                 let mut mock = MockCtx {{ clicks: 0, texts: 0, rows_begun: 0, rows_ended: 0, panels_ended: 0, last_id: 99 }};\n\
+                 let raw = sys::UiV1 {{\n\
+                     ctx: (&mut mock as *mut MockCtx).cast(),\n\
+                     button_impl: mock_button,\n\
+                     slider_impl: mock_slider,\n\
+                     text: mock_text,\n\
+                     begin_row: mock_begin_row,\n\
+                     end_row: mock_end_row,\n\
+                     begin_panel: mock_begin_panel,\n\
+                     end_panel: mock_end_panel,\n\
+                 }};\n\
+                 let ui = unsafe {{ facade::UiV1::from_raw(&raw) }};\n\
+                 assert_eq!(facade::UiV1::SERVICE_NAME, \"flowi.ui.v1\");\n\
+                 assert_eq!(facade::UiV1::SERVICE_NAME_CSTR, c\"flowi.ui.v1\");\n\
+                 {{\n\
+                     let row = ui.begin_row();\n\
+                     assert!(ui.button(\"my button\").clicked);\n\
+                     assert_eq!(mock.last_id, 0);\n\
+                     assert!(ui.button_with(\"styled\", sys::WidgetConfig {{ id: 42 }}).clicked);\n\
+                     assert!(ui.slider(2.0, sys::PlainConfig {{ step: 1.0 }}));\n\
+                     ui.text(\"hello\");\n\
+                     ui.end_row(row);\n\
+                     let (open, _panel) = ui.begin_panel();\n\
+                     assert!(open);\n\
+                 }}\n\
+                 assert_eq!(mock.clicks, 2);\n\
+                 assert_eq!(mock.last_id, 42);\n\
+                 assert_eq!(mock.texts, 1);\n\
+                 assert_eq!(mock.rows_begun, 1);\n\
+                 assert_eq!(mock.rows_ended, 1);\n\
+                 assert_eq!(mock.panels_ended, 1);\n\
+             }}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("api_gen_rs_vtable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("vtable_test.rs");
+        let bin_path = dir.join("vtable_test");
+        std::fs::write(&src_path, &harness).unwrap();
+        let compile = std::process::Command::new(rustc)
+            .args([
+                "--edition=2021",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn rustc");
+        assert!(
+            compile.status.success(),
+            "vtable Rust harness failed to compile:\n{}\n--- source ---\n{}",
+            String::from_utf8_lossy(&compile.stderr),
+            harness
+        );
+        let run = std::process::Command::new(&bin_path)
+            .output()
+            .expect("run vtable binary");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "vtable Rust harness failed at runtime:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 }

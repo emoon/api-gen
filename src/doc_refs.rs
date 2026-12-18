@@ -38,13 +38,29 @@ impl DocRefs {
             for api in &def.apis {
                 refs.owners.insert(api.name.clone());
                 refs.add_rust_names(api);
-                for func in &api.functions {
-                    let idl_name = format!("{}::{}", api.name, func.name);
-                    if RustGen::raw_declares(func) {
-                        refs.sys_names.insert(idl_name.clone(), func.c_name.clone());
+                if let Some(spec) = &api.vtable {
+                    let c_type = naming.c_type(&api.name);
+                    refs.c_names.insert(api.name.clone(), c_type);
+                    for func in &api.functions {
+                        let idl_name = format!("{}::{}", api.name, func.name);
+                        refs.sys_names.insert(
+                            idl_name.clone(),
+                            format!("{}.{}", api.name, RustGen::rust_ident(&func.name)),
+                        );
+                        refs.c_names.insert(
+                            idl_name,
+                            crate::c_gen::vtable_c_call_name(api, spec, func, naming),
+                        );
                     }
-                    refs.c_names
-                        .insert(idl_name, crate::c_gen::c_call_name(api, func));
+                } else {
+                    for func in &api.functions {
+                        let idl_name = format!("{}::{}", api.name, func.name);
+                        if RustGen::raw_declares(func) {
+                            refs.sys_names.insert(idl_name.clone(), func.c_name.clone());
+                        }
+                        refs.c_names
+                            .insert(idl_name, crate::c_gen::c_call_name(api, func));
+                    }
                 }
             }
             for cb in &def.callbacks {
@@ -377,6 +393,27 @@ mod tests {
     fn every_reference_in_the_fixture_resolves() {
         let defs = parse(LIST_DEF);
         assert_eq!(refs(&defs).unresolved(&defs[0]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn vtable_doc_refs_translate_to_c_macros_and_sys_fields() {
+        let defs = parse(
+            "struct WidgetConfig { id: u32 }\n\
+             #[vtable(\"flowi.ui.v1\")]\n\
+             api UiV1 {\n\
+                 button_impl(label: String, config: WidgetConfig)\n\
+                 text(text: String)\n\
+             }",
+        );
+        let r = refs(&defs);
+        assert_eq!(
+            r.to_c("// Call `UiV1::button_impl` or `UiV1::text` on `UiV1`.\n"),
+            "// Call `fl_button` or `fl_text` on `FlUiV1`.\n"
+        );
+        assert_eq!(
+            r.to_sys("/// Call `UiV1::button_impl` or `UiV1::text`.\n"),
+            "/// Call `UiV1.button_impl` or `UiV1.text`.\n"
+        );
     }
 
     #[test]
