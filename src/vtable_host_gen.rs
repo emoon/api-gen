@@ -349,13 +349,11 @@ fn borrowed_default_kind(
             VariableType::Str => {}
             VariableType::Primitive if v.type_name != "void" => {}
             VariableType::Regular if borrowed.contains(v.type_name.as_str()) => {
-                match borrowed_default_kind(&v.type_name, types, borrowed, visiting) {
-                    BorrowedDefault::Derive => {}
-                    BorrowedDefault::ZeroedFields => needs_zeroed = true,
-                    BorrowedDefault::None => {
-                        visiting.remove(name);
-                        return BorrowedDefault::None;
-                    }
+                if borrowed_default_kind(&v.type_name, types, borrowed, visiting)
+                    == BorrowedDefault::None
+                {
+                    visiting.remove(name);
+                    return BorrowedDefault::None;
                 }
             }
             VariableType::Regular => {
