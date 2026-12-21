@@ -451,7 +451,15 @@ impl RustGen {
                     lowered.params.push(format!("{}: &[{}]", name, elem_ty));
                     lowered.ffi.push(format!("{}.as_ptr()", name));
                 }
-                lowered.ffi.push(format!("{}.len() as u32", name));
+                if func.return_val.is_none() {
+                    let size_ident = format!("{}_size", name);
+                    lowered.pre.push(format!(
+                        "let Ok({size_ident}) = u32::try_from({name}.len()) else {{ return; }};"
+                    ));
+                    lowered.ffi.push(size_ident);
+                } else {
+                    lowered.ffi.push(format!("{}.len() as u32", name));
+                }
                 i += 1;
                 continue;
             }

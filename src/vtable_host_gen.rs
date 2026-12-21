@@ -664,6 +664,13 @@ fn write_fallback_expr<W: Write>(
     }
 }
 
+fn host_method_has_raw_ptr(func: &Function) -> bool {
+    func.function_args.iter().any(|arg| {
+        arg.vtype != VariableType::SelfType
+            && (arg.pointer || arg.const_pointer || matches!(arg.array, Some(ArrayType::Unsized)))
+    })
+}
+
 fn generate_api_host<W: Write>(
     f: &mut W,
     raw: &str,
@@ -678,12 +685,6 @@ fn generate_api_host<W: Write>(
     let adapter = format!("{name}Adapter");
 
     for func in &api.functions {
-        assert!(
-            !func.is_scope_begin && !func.is_scope_end,
-            "api_gen: vtable host adapter does not support [scope_begin]/[scope_end] slot `{}::{}`",
-            name,
-            func.name
-        );
         for out_name in &func.projected_out_args {
             let out_arg = func
                 .function_args
@@ -753,8 +754,23 @@ fn generate_api_host<W: Write>(
             Some(v) => format!(" -> {}", RustGen::rust_field_type(raw, v)),
             None => String::new(),
         };
+        let is_unsafe = host_method_has_raw_ptr(func);
         RustGen::write_comment(f, &func.doc_comments, 4)?;
-        writeln!(f, "    fn {method}({}){ret};", trait_params.join(", "))?;
+        if is_unsafe {
+            writeln!(f, "    ///")?;
+            writeln!(f, "    /// # Safety")?;
+            writeln!(
+                f,
+                "    /// Caller must uphold the C ABI validity, alignment, and aliasing contract for raw pointer arguments."
+            )?;
+            writeln!(
+                f,
+                "    unsafe fn {method}({}){ret};",
+                trait_params.join(", ")
+            )?;
+        } else {
+            writeln!(f, "    fn {method}({}){ret};", trait_params.join(", "))?;
+        }
     }
     writeln!(f, "}}")?;
     writeln!(f)?;
@@ -780,6 +796,46 @@ fn generate_api_host<W: Write>(
     writeln!(f)?;
     writeln!(
         f,
+        "    /// Constructs a raw [`{raw}::{name}`] vtable backed by a pinned `adapter` pointer."
+    )?;
+    writeln!(f, "    ///")?;
+    writeln!(f, "    /// # Safety")?;
+    writeln!(
+        f,
+        "    /// `adapter` must have write-capable provenance (not derived from a shared reference),"
+    )?;
+    writeln!(
+        f,
+        "    /// remain live and pinned at the same address for as long as the returned vtable (or any"
+    )?;
+    writeln!(
+        f,
+        "    /// copy of it) is used, and have exclusive mutable access during every slot call."
+    )?;
+    writeln!(
+        f,
+        "    /// Callers must invoke slots serialized, non-reentrantly, and on the owning thread"
+    )?;
+    writeln!(
+        f,
+        "    /// with valid borrowed arguments."
+    )?;
+    writeln!(
+        f,
+        "    pub const unsafe fn vtable_from_ptr(adapter: *mut Self) -> {raw}::{name} {{"
+    )?;
+    writeln!(f, "        {raw}::{name} {{")?;
+    writeln!(f, "            ctx: adapter.cast::<core::ffi::c_void>(),")?;
+    for func in &api.functions {
+        let field = RustGen::rust_ident(&func.name);
+        let tramp = format!("trampoline_{}", func.name);
+        writeln!(f, "            {field}: Self::{tramp},")?;
+    }
+    writeln!(f, "        }}")?;
+    writeln!(f, "    }}")?;
+    writeln!(f)?;
+    writeln!(
+        f,
         "    /// Runs `f` with a live [`{raw}::{name}`] vtable backed by `self`."
     )?;
     writeln!(f, "    ///")?;
@@ -800,17 +856,14 @@ fn generate_api_host<W: Write>(
         f,
         "    pub unsafe fn with_vtable<R>(&mut self, f: impl FnOnce(&{raw}::{name}) -> R) -> R {{"
     )?;
-    writeln!(f, "        let vtable = {raw}::{name} {{")?;
     writeln!(
         f,
-        "            ctx: (self as *mut Self).cast::<core::ffi::c_void>(),"
+        "        // SAFETY: `self` stays live and pinned at this address for the duration of `f`; caller upholds serialized single-thread access."
     )?;
-    for func in &api.functions {
-        let field = RustGen::rust_ident(&func.name);
-        let tramp = format!("trampoline_{}", func.name);
-        writeln!(f, "            {field}: Self::{tramp},")?;
-    }
-    writeln!(f, "        }};")?;
+    writeln!(
+        f,
+        "        let vtable = unsafe {{ Self::vtable_from_ptr(self as *mut Self) }};"
+    )?;
     writeln!(f, "        f(&vtable)")?;
     writeln!(f, "    }}")?;
     writeln!(f)?;
@@ -830,7 +883,10 @@ fn generate_api_host<W: Write>(
     writeln!(f, "        fallback: R,")?;
     writeln!(f, "        call: impl FnOnce(&mut H) -> R,")?;
     writeln!(f, "    ) -> R {{")?;
-    writeln!(f, "        if ctx.is_null() {{")?;
+    writeln!(
+        f,
+        "        if ctx.is_null() || !ctx.cast::<Self>().is_aligned() {{"
+    )?;
     writeln!(f, "            return fallback;")?;
     writeln!(f, "        }}")?;
     writeln!(
@@ -917,15 +973,33 @@ fn generate_api_host<W: Write>(
             "    unsafe extern \"C\" fn {tramp}({}){ret_suffix} {{",
             raw_params.join(", ")
         )?;
-        writeln!(f, "        let {pfx}fallback = {{")?;
-        write_fallback_expr(f, raw, func, "            ", &pfx)?;
-        writeln!(f, "        }};")?;
+        let fallback_arg = if func.return_val.is_some() {
+            writeln!(f, "        let {pfx}fallback = {{")?;
+            write_fallback_expr(f, raw, func, "            ", &pfx)?;
+            writeln!(f, "        }};")?;
+            format!("{pfx}fallback")
+        } else {
+            "()".to_owned()
+        };
+        let is_unsafe = host_method_has_raw_ptr(func);
         writeln!(f, "        let {pfx}call = |{pfx}host: &mut H| {{")?;
-        writeln!(
-            f,
-            "            {pfx}host.{method}({})",
-            call_args.join(", ")
-        )?;
+        if is_unsafe {
+            writeln!(
+                f,
+                "            // SAFETY: caller contract guarantees raw pointer/slice arguments satisfy the C ABI preconditions for this call."
+            )?;
+            writeln!(
+                f,
+                "            unsafe {{ {pfx}host.{method}({}) }}",
+                call_args.join(", ")
+            )?;
+        } else {
+            writeln!(
+                f,
+                "            {pfx}host.{method}({})",
+                call_args.join(", ")
+            )?;
+        }
         writeln!(f, "        }};")?;
         writeln!(
             f,
@@ -933,7 +1007,7 @@ fn generate_api_host<W: Write>(
         )?;
         writeln!(
             f,
-            "        unsafe {{ Self::dispatch({pfx}ctx, \"{}\", {pfx}fallback, {pfx}call) }}",
+            "        unsafe {{ Self::dispatch({pfx}ctx, \"{}\", {fallback_arg}, {pfx}call) }}",
             func.name
         )?;
         writeln!(f, "    }}")?;
@@ -2010,5 +2084,37 @@ fn exercises_adapter_end_to_end() {{
             "test",
             &doc_refs,
         );
+    }
+
+    #[test]
+    fn host_adapter_supports_scope_slots_and_vtable_from_ptr() {
+        let mut def = crate::api_parser::ApiDef::default();
+        crate::api_parser::ApiParser::parse_string(
+            "#[vtable(\"test.scopes.v1\")]\n\
+             api ScopesV1 {\n\
+                 [scope_begin] begin_box(width: f32)\n\
+                 [scope_end] end_box()\n\
+             }",
+            "scopes_v1.def",
+            &mut def,
+        );
+        let mut defs = vec![def];
+        crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
+        let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
+        let dir = std::env::temp_dir().join(format!("api_gen_vtable_scopes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::generate(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &defs,
+            "crate::sys",
+            "test",
+            &doc_refs,
+        )
+        .unwrap());
+        let out = std::fs::read_to_string(dir.join("scopes_v1.rs")).unwrap();
+        assert!(out.contains("fn begin_box(&mut self, width: f32);"), "{out}");
+        assert!(out.contains("fn end_box(&mut self);"), "{out}");
+        assert!(out.contains("pub const unsafe fn vtable_from_ptr(adapter: *mut Self)"), "{out}");
     }
 }
