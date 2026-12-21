@@ -360,7 +360,9 @@ fn borrowed_default_kind(
                 if types
                     .structs
                     .get(v.type_name.as_str())
-                    .is_some_and(|s| s.has_attribute("Default"))
+                    .is_some_and(|s| {
+                        !s.is_handle_type && !s.is_opaque() && s.has_attribute("Default")
+                    })
                 {
                     continue;
                 }
@@ -409,7 +411,7 @@ fn write_borrowed_default_impl<W: Write>(
         } else if types
             .structs
             .get(var.type_name.as_str())
-            .is_some_and(|s| s.has_attribute("Default"))
+            .is_some_and(|s| !s.is_handle_type && !s.is_opaque() && s.has_attribute("Default"))
         {
             writeln!(f, "            {field}: {raw}::{}::default(),", var.type_name)?;
         } else {
@@ -815,9 +817,13 @@ fn generate_api_host<W: Write>(
     writeln!(f, "    /// # Safety")?;
     writeln!(
         f,
-        "    /// When non-null, `ctx` must point to a live `Self` for serialized, non-reentrant,"
+        "    /// When non-null, `ctx` must point to a live `Self` with exclusive mutable access for"
     )?;
-    writeln!(f, "    /// same-thread calls.")?;
+    writeln!(
+        f,
+        "    /// the duration of `dispatch`, and calls must be serialized, non-reentrant, and on"
+    )?;
+    writeln!(f, "    /// the same thread.")?;
     writeln!(f, "    unsafe fn dispatch<R>(")?;
     writeln!(f, "        ctx: *mut core::ffi::c_void,")?;
     writeln!(f, "        slot: &'static str,")?;
@@ -1527,6 +1533,102 @@ fn exercises_adapter_end_to_end() {{
         assert!(!host_rs.contains("pub struct Cfg"), "{host_rs}");
         assert_eq!(host_rs.matches("unsafe fn dispatch<R>(").count(), 1, "{host_rs}");
         assert_eq!(host_rs.matches("fn drop_swallowing_panic<T>(").count(), 1, "{host_rs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn borrowed_default_handles_zeroed_structs_handles_and_non_default_enums() {
+        let dir = std::env::temp_dir().join(format!("api_gen_vtable_def_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc_dir = dir.join("svc");
+        let facade_dir = dir.join("facade");
+        let rust_dir = dir.join("sys");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        std::fs::write(
+            svc_dir.join("defs.def"),
+            "#[handle(u32, invalid = 0)]\n\
+             #[attributes(Default)]\n\
+             struct ItemId {}\n\
+             #[attributes(Copy)]\n\
+             struct Rgb { r: u8, g: u8, b: u8 }\n\
+             #[attributes(Copy)]\n\
+             struct Inner { label: String, color: Rgb, id: ItemId }\n\
+             #[attributes(Copy)]\n\
+             struct Outer { inner: Inner, count: u32 }\n\
+             #[attributes(Copy)]\n\
+             struct WithEnum { label: String, mode: Mode }\n\
+             enum Mode { A, B }\n\
+             #[vtable(\"test.defs.v1\")]\n\
+             api Defs {\n\
+                 a(outer: Outer) -> i32\n\
+                 b(with_enum: WithEnum) -> i32\n\
+             }\n",
+        )
+        .unwrap();
+        generate(&Config {
+            naming: Naming::new("Fl", "fl"),
+            api_dir: svc_dir,
+            rust_dir: Some(rust_dir.clone()),
+            rust_root: Some("crate::sys".to_owned()),
+            facade_dir: Some(facade_dir.clone()),
+            facade_raw_path: Some("crate::sys".to_owned()),
+            gen_script: Some("test".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let sys_rs = std::fs::read_to_string(rust_dir.join("defs.rs")).unwrap();
+        let facade_rs = std::fs::read_to_string(facade_dir.join("defs.rs")).unwrap();
+        assert!(facade_rs.contains("impl Default for Inner<'_>"), "{facade_rs}");
+        assert!(facade_rs.contains("color: unsafe { core::mem::zeroed() }"), "{facade_rs}");
+        assert!(facade_rs.contains("id: unsafe { core::mem::zeroed() }"), "{facade_rs}");
+        assert!(!facade_rs.contains("ItemId::default()"), "{facade_rs}");
+        assert!(
+            facade_rs.contains("#[derive(Copy, Clone, Default)]\npub struct Outer<'a>"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("#[derive(Copy, Clone)]\npub struct WithEnum<'a>"),
+            "{facade_rs}"
+        );
+        assert!(!facade_rs.contains("impl Default for WithEnum"), "{facade_rs}");
+
+        let harness = dir.join("compile_check.rs");
+        std::fs::write(
+            &harness,
+            format!(
+                "pub mod sys {{\n\
+                    #[repr(C)]\n\
+                    #[derive(Copy, Clone, Debug)]\n\
+                    pub struct RawStr {{ pub data: *const core::ffi::c_char, pub packed: u64 }}\n\
+                    impl RawStr {{\n\
+                        pub fn borrow(s: &str) -> Self {{ Self {{ data: s.as_ptr().cast(), packed: s.len() as u64 }} }}\n\
+                    }}\n\
+                    pub mod defs {{\n{sys_rs}\n}}\n\
+                    pub use defs::*;\n\
+                }}\n\
+                pub mod facade {{\n{facade_rs}\n}}\n\
+                pub fn use_defaults() -> (facade::Outer<'static>, facade::Inner<'static>) {{\n\
+                    (facade::Outer::default(), facade::Inner::default())\n\
+                }}\n"
+            ),
+        )
+        .unwrap();
+        let out_lib = dir.join("libcompile_check.rlib");
+        let rustc = Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                harness.to_str().unwrap(),
+                "-o",
+                out_lib.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            rustc.status.success(),
+            "rustc failed:\n{}",
+            String::from_utf8_lossy(&rustc.stderr)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
