@@ -14,6 +14,7 @@ mod read_gen;
 mod rust_gen;
 mod safe_event_gen;
 mod test_gen;
+mod vtable_host_gen;
 
 #[macro_use]
 extern crate pest_derive;
@@ -141,6 +142,12 @@ pub struct Config {
     /// Rust path under which the façade (`facade_dir`) names the raw bindings, e.g.
     /// `Some("crate::sys")`. None keeps `flowi_sys`.
     pub facade_raw_path: Option<String>,
+    /// Output dir for generated Rust host-side adapters (`<Name>Policy`, `<Name>Host`,
+    /// `<Name>Adapter`) for `#[vtable(...)]` APIs. None skips host-adapter generation.
+    pub vtable_host_dir: Option<PathBuf>,
+    /// Rust path under which generated host adapters (`vtable_host_dir`) name the raw
+    /// bindings, e.g. `Some("crate::sys")`. None keeps `crate`.
+    pub vtable_host_raw_path: Option<String>,
     /// Rust path of the guard function (`crate::frame_thread::frame_thread_guard`) every façade
     /// forwarder of a `#[frame_context]` api block calls first, as
     /// `let _frame = <path>("<Block>::<fn>");`. It takes the entry-point name and returns a
@@ -288,6 +295,9 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
     }
     if let Some(facade) = &cfg.facade_dir {
         std::fs::create_dir_all(facade).map_err(io("creating", facade))?;
+    }
+    if let Some(host_dir) = &cfg.vtable_host_dir {
+        std::fs::create_dir_all(host_dir).map_err(io("creating", host_dir))?;
     }
     if let Some(wrapper_dir) = &cfg.service_wrapper_dir {
         std::fs::create_dir_all(wrapper_dir).map_err(io("creating", wrapper_dir))?;
@@ -465,6 +475,7 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
 
     let mut facade_modules: Vec<String> = Vec::new();
     let mut service_wrapper_modules: Vec<String> = Vec::new();
+    let mut vtable_host_modules: Vec<String> = Vec::new();
     for api_def in &emitted {
         if let Some(rust_dir) = &cfg.rust_dir {
             RustGen::generate(
@@ -501,9 +512,10 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
             }
         }
         if let Some(facade) = &cfg.facade_dir {
-            if RustGen::generate_facade(
+            if RustGen::generate_facade_with_defs(
                 utf8(facade)?,
                 api_def,
+                &api_defs,
                 gen_script(cfg),
                 cfg.facade_frame_guard.as_deref(),
                 cfg.facade_raw_path.as_deref().unwrap_or("flowi_sys"),
@@ -514,6 +526,25 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
                 facade,
             ))? {
                 facade_modules.push(api_def.base_filename.clone());
+            }
+        }
+        if let Some(host_dir) = &cfg.vtable_host_dir {
+            if vtable_host_gen::generate(
+                utf8(host_dir)?,
+                api_def,
+                &api_defs,
+                cfg.vtable_host_raw_path.as_deref().unwrap_or("crate"),
+                gen_script(cfg),
+                &doc_refs,
+            )
+            .map_err(io(
+                &format!(
+                    "writing the vtable host adapter for {} into",
+                    api_def.base_filename
+                ),
+                host_dir,
+            ))? {
+                vtable_host_modules.push(api_def.base_filename.clone());
             }
         }
         if let Some(c_include_root) = &cfg.c_include_root {
@@ -559,6 +590,16 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
             gen_script(cfg),
         )
         .map_err(io("writing service-wrapper mod.rs into", wrapper_dir))?;
+    }
+
+    if let Some(host_dir) = &cfg.vtable_host_dir {
+        vtable_host_gen::write_mod_file(
+            utf8(host_dir)?,
+            &vtable_host_modules,
+            cfg.rust_allow_dead_code,
+            gen_script(cfg),
+        )
+        .map_err(io("writing vtable host mod.rs into", host_dir))?;
     }
 
     let mut exported_symbols = 0;
@@ -715,6 +756,8 @@ mod tests {
             c_include_root: None,
             facade_dir: None,
             facade_raw_path: None,
+            vtable_host_dir: None,
+            vtable_host_raw_path: None,
             facade_frame_guard: None,
             service_wrapper_dir: Some(wrapper_dir.clone()),
             service_wrapper_raw_path: None,

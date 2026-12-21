@@ -108,7 +108,16 @@ vtable_attr = { ("#[vtable(") ~ vtable_quoted_id ~ ((",") ~ ("prefix") ~ ("=") ~
 vtable_quoted_id = ${ "\"" ~ vtable_service_id ~ "\"" }
 vtable_quoted_prefix = ${ "\"" ~ name ~ "\"" }
 vtable_service_id = @{ (('a'..'z') | ('A'..'Z') | ('0'..'9') | "." | "_" | "-")+ }
-apifnlist = { (doc_comment | apifn)* }
+apifnlist = { (doc_comment | api_proj_fn | apifn)* }
+// `from SourceApi::slot [as name]([out] arg, other: NewType) -> ResultStruct`
+// projects a slot from an existing (possibly reference_dirs) `api` block into a
+// `#[vtable(...)]` service without duplicating its definition.
+api_proj_fn = { ("from") ~ name ~ ("::") ~ name ~ proj_as? ~ ("(" ~ api_proj_args? ~ ")")? ~ retexp? }
+proj_as = { as_kw ~ name }
+as_kw = @{ "as" ~ !("_" | ASCII_ALPHANUMERIC) }
+api_proj_args = { api_proj_arg ~ ((",") ~ api_proj_arg)* ~ (",")? }
+api_proj_arg = { out_proj_arg | var }
+out_proj_arg = { ("[out]") ~ name }
 
 // Per-slot markers, in any combination. `[manual]` keeps the slot's
 // C prototype, call macro and sys binding but tells the Rust façade
@@ -152,7 +161,14 @@ transfer_arg = { transfer_typ ~ var }
 // prototype and direct call macro.
 varargs   = { "..." }
 
-structdef = { (handle | attributes | view_attr | read_attr)* ~ ("struct") ~ name ~ ("{") ~ fieldlist? ~ ("}") }
+structdef = { (handle | attributes | view_attr | read_attr)* ~ ("struct") ~ name ~ (struct_proj_body | ("{") ~ fieldlist? ~ ("}")) }
+// `struct Foo from Bar { omit field, other: NewType }` projects a struct from an
+// existing (possibly reference_dirs) definition, keeping all other fields in order.
+struct_proj_body = { ("from") ~ name ~ ("{") ~ struct_proj_list? ~ ("}") }
+struct_proj_list = { (doc_comment | struct_proj_item)* }
+struct_proj_item = { (omit_item | var) ~ fieldsep? }
+omit_item = { omit_kw ~ name }
+omit_kw = @{ "omit" ~ !("_" | ASCII_ALPHANUMERIC) }
 enumdef   = { (attributes | enum_prefix | view_attr)* ~ ("enum") ~ name ~ ("{") ~ fieldlist? ~ ("}") }
 fieldlist = { (doc_comment | field)* }
 field     = { field_attrs? ~ (union_field | var | function | enum_type) ~ fieldsep? }

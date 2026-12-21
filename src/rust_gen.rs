@@ -616,7 +616,7 @@ impl RustGen {
     /// -> c_char, the rest straight), and every other named type - including an
     /// opaque handle - is its unprefixed IDL name through the crate root
     /// (crate::Color).
-    fn rust_base_type(root: &str, var: &Variable) -> String {
+    pub(crate) fn rust_base_type(root: &str, var: &Variable) -> String {
         // An extern opaque dep is a module-local uninhabited ZST named by its
         // verbatim external C type (UiCtx, FlArena) - never crate::-qualified.
         if var.is_extern_opaque {
@@ -2689,6 +2689,7 @@ impl RustGen {
         raw: &str,
         api: &Api,
         spec: &VtableSpec,
+        borrowed_configs: &std::collections::HashSet<&str>,
     ) -> io::Result<()> {
         let mut scope_pairs: Vec<(&Function, &Function, String)> = Vec::new();
         for func in &api.functions {
@@ -2757,6 +2758,10 @@ impl RustGen {
         writeln!(f, "    ///   or pointer argument before returning.")?;
         writeln!(
             f,
+            "    /// - Calls must be serialized, non-reentrant, and on the owning thread."
+        )?;
+        writeln!(
+            f,
             "    /// - Every host slot must return ABI-valid values (valid `bool`s, in-range enum"
         )?;
         writeln!(
@@ -2810,7 +2815,29 @@ impl RustGen {
             }
 
             let slot_field = Self::rust_ident(&func.name);
-            let (params, ffi, prelude, pre) = Self::facade_args(raw, &borrowed_func, None, None);
+            let (mut params, mut ffi, prelude, pre) =
+                Self::facade_args(raw, &borrowed_func, None, None);
+            for arg in borrowed_func
+                .function_args
+                .iter()
+                .filter(|a| a.vtype != VariableType::SelfType)
+            {
+                if arg.vtype == VariableType::Regular
+                    && !arg.pointer
+                    && !arg.const_pointer
+                    && arg.array.is_none()
+                    && borrowed_configs.contains(arg.type_name.as_str())
+                {
+                    let name = Self::rust_ident(&arg.name);
+                    let prefix = format!("{name}: ");
+                    if let Some(pidx) = params.iter().position(|p| p.starts_with(&prefix)) {
+                        params[pidx] = format!("{name}: {}<'_>", arg.type_name);
+                    }
+                    if let Some(fidx) = ffi.iter().position(|e| e == &name) {
+                        ffi[fidx] = format!("{name}.to_raw()");
+                    }
+                }
+            }
             let mut full_params = vec!["&self".to_owned()];
             full_params.extend(params.iter().cloned());
             let full_params_str = full_params.join(", ");
@@ -2852,7 +2879,9 @@ impl RustGen {
             }
 
             let has_default_shorthand = func.name.ends_with("_impl")
-                && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| cfg.has_default);
+                && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| {
+                    cfg.has_default && !borrowed_configs.contains(cfg.type_name.as_str())
+                });
 
             let (ret_ty, tail) = Self::facade_call_expr(raw, &borrowed_func, call);
             if has_default_shorthand {
@@ -2923,9 +2952,30 @@ impl RustGen {
     /// `<Domain>Scope` guard prepended when the block carries a `[scope_begin]` /
     /// `[scope_end]` pair). Returns true if anything was written (so the mod index
     /// can list it).
+    #[cfg(test)]
     pub fn generate_facade(
         fl_ui_gen_dir: &str,
         api_def: &ApiDef,
+        script: &str,
+        frame_guard: Option<&str>,
+        raw: &str,
+        doc_refs: &crate::doc_refs::DocRefs,
+    ) -> io::Result<bool> {
+        Self::generate_facade_with_defs(
+            fl_ui_gen_dir,
+            api_def,
+            std::slice::from_ref(api_def),
+            script,
+            frame_guard,
+            raw,
+            doc_refs,
+        )
+    }
+
+    pub fn generate_facade_with_defs(
+        fl_ui_gen_dir: &str,
+        api_def: &ApiDef,
+        all_defs: &[ApiDef],
         script: &str,
         frame_guard: Option<&str>,
         raw: &str,
@@ -2958,12 +3008,38 @@ impl RustGen {
             Self::generate_mirror_struct(f, raw, sdef)?;
         }
 
+        let has_vtable = api_def.apis.iter().any(|a| a.vtable.is_some());
+        let vtable_borrowed = if has_vtable {
+            crate::vtable_host_gen::borrowed_structs(api_def, all_defs)
+        } else {
+            Vec::new()
+        };
+        let vtable_borrowed_names: std::collections::HashSet<&str> =
+            vtable_borrowed.iter().map(|s| s.name.as_str()).collect();
+        if has_vtable {
+            crate::vtable_host_gen::assert_no_raw_str_structs(
+                api_def,
+                all_defs,
+                &vtable_borrowed_names,
+            );
+        }
+        for sdef in &vtable_borrowed {
+            crate::vtable_host_gen::write_borrowed_struct(
+                f,
+                raw,
+                sdef,
+                &vtable_borrowed_names,
+                false,
+                all_defs,
+            )?;
+        }
+
         for api in &api_def.apis {
             if api.is_service {
                 continue;
             }
             if let Some(spec) = &api.vtable {
-                Self::generate_vtable_facade(f, raw, api, spec)?;
+                Self::generate_vtable_facade(f, raw, api, spec, &vtable_borrowed_names)?;
                 continue;
             }
             let transfer_pairs = Self::validate_transfer_api(api)

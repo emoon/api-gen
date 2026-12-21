@@ -311,6 +311,37 @@ pub struct Function {
     /// `[frame]`: this slot's façade forwarder opens with the frame guard even when its
     /// block is not `#[frame_context]`.
     pub is_frame: bool,
+    /// `from SourceApi::slot ...` projection resolved in [`ApiParser::second_pass`].
+    pub projection: Option<ApiProjection>,
+    /// Argument names promoted via `[out]` into the projected result struct, in order.
+    /// Host trampolines preserve these incoming values in deny/panic/null-ctx fallbacks.
+    pub projected_out_args: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StructProjItem {
+    Omit(String),
+    Replace(Variable),
+}
+
+#[derive(Debug, Clone)]
+pub struct StructProjection {
+    pub source: String,
+    pub items: Vec<StructProjItem>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApiProjArg {
+    Out(String),
+    Replace(Variable),
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiProjection {
+    pub source_api: String,
+    pub source_fn: String,
+    pub args: Vec<ApiProjArg>,
+    pub result_struct: Option<String>,
 }
 
 impl Default for Function {
@@ -338,6 +369,8 @@ impl Default for Function {
             is_status: false,
             is_thread_safe: false,
             is_frame: false,
+            projection: None,
+            projected_out_args: Vec::new(),
         }
     }
 }
@@ -438,6 +471,8 @@ pub struct Struct {
     /// `#[read(<Name>)]`: the owned type the reader answers, when the convention
     /// would build an unusable name.
     pub read_owned: Option<String>,
+    /// `struct Foo from Bar { ... }` projection resolved in [`ApiParser::second_pass`].
+    pub projection: Option<StructProjection>,
 }
 
 /// The variant a plain enum values zero, following C's sequential numbering: an
@@ -883,6 +918,9 @@ impl ApiParser {
                     sdef.read = true;
                     sdef.read_owned = Self::first_child_str(entry, Rule::name);
                 }
+                Rule::struct_proj_body => {
+                    sdef.projection = Some(Self::fill_struct_projection(entry));
+                }
                 Rule::fieldlist => {
                     let (var_entries, func_entries, field_order) = Self::fill_field_list(entry);
                     sdef.variables = var_entries;
@@ -1231,9 +1269,117 @@ impl ApiParser {
                     def_file, api.name, func.name
                 );
             }
+        } else {
+            for func in &api.functions {
+                assert!(
+                    func.projection.is_none(),
+                    "{}: api `{}` slot `{}` uses `from` projection, which is only supported on #[vtable(...)] api blocks",
+                    def_file, api.name, func.name
+                );
+            }
         }
 
         api
+    }
+
+    fn fill_struct_projection(rule: Pair<Rule>) -> StructProjection {
+        let mut source = String::new();
+        let mut items = Vec::new();
+        let mut doc_comments = Vec::new();
+        for entry in rule.into_inner() {
+            match entry.as_rule() {
+                Rule::name => source = entry.as_str().to_owned(),
+                Rule::struct_proj_list => {
+                    for item in entry.into_inner() {
+                        match item.as_rule() {
+                            Rule::doc_comment => {
+                                doc_comments.push(Self::strip_doc_marker(item.as_str()));
+                            }
+                            Rule::struct_proj_item => {
+                                let inner = item.into_inner().next().expect("struct proj item");
+                                match inner.as_rule() {
+                                    Rule::omit_item => {
+                                        let field = Self::first_child_str(inner, Rule::name)
+                                            .expect("omit field name");
+                                        items.push(StructProjItem::Omit(field));
+                                    }
+                                    Rule::var => {
+                                        items.push(StructProjItem::Replace(Self::get_variable(
+                                            inner,
+                                            &doc_comments,
+                                        )));
+                                    }
+                                    _ => (),
+                                }
+                                doc_comments.clear();
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        StructProjection { source, items }
+    }
+
+    fn get_api_proj_function(rule: Pair<Rule>, doc_comments: &[String]) -> Function {
+        let mut names = Vec::new();
+        let mut args = Vec::new();
+        let mut result_struct = None;
+        for entry in rule.into_inner() {
+            match entry.as_rule() {
+                Rule::name => names.push(entry.as_str().to_owned()),
+                Rule::proj_as => {
+                    names.push(Self::first_child_str(entry, Rule::name).expect("as alias"));
+                }
+                Rule::api_proj_args => {
+                    for arg in entry.into_inner() {
+                        let inner = arg.into_inner().next().expect("api proj arg");
+                        match inner.as_rule() {
+                            Rule::out_proj_arg => {
+                                let field = Self::first_child_str(inner, Rule::name)
+                                    .expect("[out] arg name");
+                                args.push(ApiProjArg::Out(field));
+                            }
+                            Rule::var => {
+                                args.push(ApiProjArg::Replace(Self::get_variable(inner, &[])));
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                Rule::retexp => {
+                    let ret = Self::get_variable(entry, &[]);
+                    assert!(
+                        ret.vtype == VariableType::Regular
+                            && !ret.pointer
+                            && !ret.const_pointer
+                            && ret.array.is_none()
+                            && !ret.optional,
+                        "api_gen: projected slot return `-> {}` must be a by-value result struct name",
+                        ret.type_name
+                    );
+                    result_struct = Some(ret.type_name);
+                }
+                _ => (),
+            }
+        }
+        let source_api = names.remove(0);
+        let source_fn = names.remove(0);
+        let alias = names.into_iter().next().unwrap_or_else(|| source_fn.clone());
+        Function {
+            doc_comments: doc_comments.to_owned(),
+            name: alias,
+            func_type: FunctionType::Static,
+            projection: Some(ApiProjection {
+                source_api,
+                source_fn,
+                args,
+                result_struct,
+            }),
+            ..Function::default()
+        }
     }
 
     /// Parse the function list inside an api block, threading doc comments onto
@@ -1246,6 +1392,10 @@ impl ApiParser {
         for entry in rule.into_inner() {
             match entry.as_rule() {
                 Rule::doc_comment => doc_comments.push(Self::strip_doc_marker(entry.as_str())),
+                Rule::api_proj_fn => {
+                    functions.push(Self::get_api_proj_function(entry, &doc_comments));
+                    doc_comments.clear();
+                }
                 Rule::apifn => {
                     functions.push(Self::get_api_function(entry, &doc_comments));
                     doc_comments.clear();
@@ -1698,9 +1848,457 @@ impl ApiParser {
         }
     }
 
+    fn resolve_struct_projections(api_defs: &mut [ApiDef]) {
+        let mut defined_in: HashMap<String, String> = HashMap::new();
+        for def in api_defs.iter() {
+            for s in &def.structs {
+                if let Some(prev) = defined_in.insert(s.name.clone(), def.base_filename.clone()) {
+                    let has_proj = api_defs
+                        .iter()
+                        .flat_map(|d| d.structs.iter())
+                        .any(|st| st.name == s.name && st.projection.is_some());
+                    if has_proj {
+                        panic!(
+                            "{}: struct `{}` is ambiguous across `{}` and `{}`",
+                            def.base_filename, s.name, prev, def.base_filename
+                        );
+                    }
+                }
+            }
+        }
+        loop {
+            let pending: Vec<(usize, usize)> = api_defs
+                .iter()
+                .enumerate()
+                .flat_map(|(di, d)| {
+                    d.structs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.projection.is_some())
+                        .map(move |(si, _)| (di, si))
+                })
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+
+            let mut progressed = false;
+            for (di, si) in &pending {
+                let proj = api_defs[*di].structs[*si]
+                    .projection
+                    .clone()
+                    .expect("pending projection");
+                let matches: Vec<&Struct> = api_defs
+                    .iter()
+                    .flat_map(|d| d.structs.iter())
+                    .filter(|s| s.name == proj.source && s.projection.is_none())
+                    .collect();
+                if matches.is_empty() {
+                    continue;
+                }
+                let target_name = api_defs[*di].structs[*si].name.clone();
+                let target_file = api_defs[*di].base_filename.clone();
+                assert!(
+                    matches.len() == 1,
+                    "{}: struct `{}` projection source `{}` is ambiguous across: {}",
+                    target_file,
+                    target_name,
+                    proj.source,
+                    matches
+                        .iter()
+                        .map(|s| s.def_file.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let source = matches[0];
+                assert!(
+                    !source.is_opaque()
+                        && !source.is_handle_type
+                        && source.functions.is_empty()
+                        && source.variables.iter().all(|v| v.union_variants.is_none()),
+                    "{}: struct `{}` cannot project from `{}` because it is opaque, a handle, or has function/union fields",
+                    target_file,
+                    target_name,
+                    proj.source
+                );
+                let mut vars = source.variables.clone();
+                let source_docs = source.doc_comments.clone();
+                let mut touched: HashSet<String> = HashSet::new();
+                for item in proj.items {
+                    match item {
+                        StructProjItem::Omit(field) => {
+                            assert!(
+                                touched.insert(field.clone()),
+                                "{}: struct `{}` projection repeats field `{}`",
+                                target_file,
+                                target_name,
+                                field
+                            );
+                            let idx = vars
+                                .iter()
+                                .position(|v| v.name == field)
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "{}: struct `{}` cannot omit unknown field `{}` from `{}`",
+                                        target_file, target_name, field, proj.source
+                                    )
+                                });
+                            vars.remove(idx);
+                        }
+                        StructProjItem::Replace(new_var) => {
+                            assert!(
+                                touched.insert(new_var.name.clone()),
+                                "{}: struct `{}` projection repeats field `{}`",
+                                target_file,
+                                target_name,
+                                new_var.name
+                            );
+                            let idx = vars
+                                .iter()
+                                .position(|v| v.name == new_var.name)
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "{}: struct `{}` cannot replace unknown field `{}` from `{}`",
+                                        target_file, target_name, new_var.name, proj.source
+                                    )
+                                });
+                            let mut merged = new_var;
+                            if merged.doc_comments.is_empty() {
+                                merged.doc_comments = vars[idx].doc_comments.clone();
+                            }
+                            if merged.default_value.is_empty() {
+                                merged.default_value = vars[idx].default_value.clone();
+                            }
+                            vars[idx] = merged;
+                        }
+                    }
+                }
+                assert!(
+                    !vars.is_empty(),
+                    "{}: struct `{}` projection from `{}` omits all fields",
+                    target_file,
+                    target_name,
+                    proj.source
+                );
+                let target = &mut api_defs[*di].structs[*si];
+                if target.doc_comments.is_empty() {
+                    target.doc_comments = source_docs;
+                }
+                target.field_order = (0..vars.len()).map(FieldRef::Var).collect();
+                target.variables = vars;
+                target.projection = None;
+                progressed = true;
+            }
+
+            if !progressed {
+                let unresolved: Vec<String> = pending
+                    .iter()
+                    .map(|(di, si)| {
+                        let s = &api_defs[*di].structs[*si];
+                        let src = &s.projection.as_ref().unwrap().source;
+                        format!("{} from {}", s.name, src)
+                    })
+                    .collect();
+                panic!(
+                    "api_gen: unresolved or cyclic struct projection(s): {}",
+                    unresolved.join(", ")
+                );
+            }
+        }
+    }
+
+    fn resolve_api_projections(api_defs: &mut [ApiDef]) {
+        struct SourceSlot {
+            def_file: String,
+            doc_comments: Vec<String>,
+            args: Vec<Variable>,
+            ret: Option<Variable>,
+            has_varargs: bool,
+            is_retained: bool,
+            is_transfer: bool,
+            is_status: bool,
+            is_drop: bool,
+            is_scope_begin: bool,
+            is_scope_end: bool,
+        }
+        let mut sources: HashMap<(String, String), SourceSlot> = HashMap::new();
+        let mut existing_types: HashSet<String> = HashSet::new();
+        let mut opaque_types: HashSet<String> = HashSet::new();
+        let mut callback_names: HashSet<String> = HashSet::new();
+        let mut copy_types: HashSet<String> = HashSet::new();
+        let mut enum_names: HashSet<String> = HashSet::new();
+
+        for def in api_defs.iter() {
+            for s in &def.structs {
+                existing_types.insert(s.name.clone());
+                if s.is_opaque() {
+                    opaque_types.insert(s.name.clone());
+                }
+                if s.has_attribute("Copy") || s.is_handle_type {
+                    copy_types.insert(s.name.clone());
+                }
+            }
+            for e in &def.enums {
+                existing_types.insert(e.name.clone());
+                enum_names.insert(e.name.clone());
+                copy_types.insert(e.name.clone());
+            }
+            for cb in &def.callbacks {
+                existing_types.insert(cb.name.clone());
+                callback_names.insert(cb.name.clone());
+                copy_types.insert(cb.name.clone());
+            }
+            for ext in &def.externs {
+                existing_types.insert(ext.name.clone());
+                if ext.kind == ExternKind::Opaque {
+                    opaque_types.insert(ext.name.clone());
+                }
+            }
+            for api in &def.apis {
+                if api.vtable.is_some() {
+                    continue;
+                }
+                for func in &api.functions {
+                    let key = (api.name.clone(), func.name.clone());
+                    let slot = SourceSlot {
+                        def_file: def.base_filename.clone(),
+                        doc_comments: func.doc_comments.clone(),
+                        args: func.function_args.clone(),
+                        ret: func.return_val.clone(),
+                        has_varargs: func.has_varargs,
+                        is_retained: func.is_retained,
+                        is_transfer: func.is_transfer,
+                        is_status: func.is_status,
+                        is_drop: func.is_drop,
+                        is_scope_begin: func.is_scope_begin,
+                        is_scope_end: func.is_scope_end,
+                    };
+                    if let Some(prev) = sources.insert(key, slot) {
+                        panic!(
+                            "{}: duplicate projection source `{}::{}` (also defined in `{}`)",
+                            def.base_filename, api.name, func.name, prev.def_file
+                        );
+                    }
+                }
+            }
+        }
+
+        let is_copy_var = |v: &Variable| -> bool {
+            if v.pointer || v.const_pointer {
+                return true;
+            }
+            if matches!(v.array, Some(ArrayType::Unsized)) {
+                return false;
+            }
+            match v.vtype {
+                VariableType::Primitive | VariableType::Str | VariableType::Enum => true,
+                VariableType::Regular => {
+                    copy_types.contains(&v.type_name) || enum_names.contains(&v.type_name)
+                }
+                _ => false,
+            }
+        };
+
+        for def in api_defs.iter_mut() {
+            let def_file = def.base_filename.clone();
+            let mut new_structs: Vec<Struct> = Vec::new();
+            for api in &mut def.apis {
+                for func in &mut api.functions {
+                    let Some(proj) = func.projection.take() else {
+                        continue;
+                    };
+                    let key = (proj.source_api.clone(), proj.source_fn.clone());
+                    let source = sources.get(&key).unwrap_or_else(|| {
+                        panic!(
+                            "{}: vtable api `{}` slot `{}` projects unknown source `{}::{}`",
+                            def_file, api.name, func.name, proj.source_api, proj.source_fn
+                        )
+                    });
+                    assert!(
+                        !source.has_varargs
+                            && !source.is_retained
+                            && !source.is_transfer
+                            && !source.is_status
+                            && !source.is_drop
+                            && !source.is_scope_begin
+                            && !source.is_scope_end,
+                        "{}: vtable api `{}` slot `{}` cannot project `{}::{}` because it carries unsupported slot semantics (varargs/retained/transfer/status/drop/scope)",
+                        def_file, api.name, func.name, proj.source_api, proj.source_fn
+                    );
+                    let src_docs = source.doc_comments.clone();
+                    let mut args = source.args.clone();
+                    let src_ret = source.ret.clone();
+                    let mut touched: HashSet<String> = HashSet::new();
+                    let mut out_fields: Vec<Variable> = Vec::new();
+                    let mut out_arg_names: Vec<String> = Vec::new();
+                    for arg_override in proj.args {
+                        match arg_override {
+                            ApiProjArg::Out(arg_name) => {
+                                assert!(
+                                    touched.insert(arg_name.clone()),
+                                    "{}: vtable api `{}` slot `{}` repeats projection arg `{}`",
+                                    def_file, api.name, func.name, arg_name
+                                );
+                                let idx = args
+                                    .iter()
+                                    .position(|a| a.name == arg_name)
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "{}: vtable api `{}` slot `{}` marks unknown arg `{}` as [out]",
+                                            def_file, api.name, func.name, arg_name
+                                        )
+                                    });
+                                let arg = &mut args[idx];
+                                assert!(
+                                    arg.pointer
+                                        && !arg.const_pointer
+                                        && arg.array.is_none()
+                                        && arg.slice_elem.is_none()
+                                        && arg.array_param.is_none()
+                                        && !arg.is_transfer
+                                        && !arg.optional
+                                        && arg.type_name != "void"
+                                        && !opaque_types.contains(&arg.type_name)
+                                        && !callback_names.contains(&arg.type_name),
+                                    "{}: vtable api `{}` slot `{}` [out] arg `{}` must be a mutable non-opaque value pointer in `{}::{}`",
+                                    def_file,
+                                    api.name,
+                                    func.name,
+                                    arg_name,
+                                    proj.source_api,
+                                    proj.source_fn
+                                );
+                                arg.pointer = false;
+                                out_arg_names.push(arg.name.clone());
+                                out_fields.push(arg.clone());
+                            }
+                            ApiProjArg::Replace(new_arg) => {
+                                assert!(
+                                    touched.insert(new_arg.name.clone()),
+                                    "{}: vtable api `{}` slot `{}` repeats projection arg `{}`",
+                                    def_file, api.name, func.name, new_arg.name
+                                );
+                                let idx = args
+                                    .iter()
+                                    .position(|a| a.name == new_arg.name)
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "{}: vtable api `{}` slot `{}` replaces unknown arg `{}` in `{}::{}`",
+                                            def_file,
+                                            api.name,
+                                            func.name,
+                                            new_arg.name,
+                                            proj.source_api,
+                                            proj.source_fn
+                                        )
+                                    });
+                                let mut merged = new_arg;
+                                if merged.doc_comments.is_empty() {
+                                    merged.doc_comments = args[idx].doc_comments.clone();
+                                }
+                                args[idx] = merged;
+                            }
+                        }
+                    }
+
+                    if out_fields.is_empty() {
+                        assert!(
+                            proj.result_struct.is_none(),
+                            "{}: vtable api `{}` slot `{}` declares `-> {}` without any [out] args",
+                            def_file,
+                            api.name,
+                            func.name,
+                            proj.result_struct.as_deref().unwrap_or("")
+                        );
+                        func.return_val = src_ret;
+                    } else {
+                        let result_name = proj.result_struct.unwrap_or_else(|| {
+                            panic!(
+                                "{}: vtable api `{}` slot `{}` uses [out] args and must declare `-> ResultStruct`",
+                                def_file, api.name, func.name
+                            )
+                        });
+                        assert!(
+                            existing_types.insert(result_name.clone()),
+                            "{}: vtable api `{}` slot `{}` result struct `{}` collides with an existing type",
+                            def_file, api.name, func.name, result_name
+                        );
+                        let mut result_fields: Vec<Variable> = Vec::new();
+                        let mut seen_fields: HashSet<String> = HashSet::new();
+                        if let Some(mut ret) = src_ret {
+                            let ret_field_name = if ret.vtype == VariableType::Regular {
+                                ret.type_name.to_snake_case()
+                            } else {
+                                "value".to_owned()
+                            };
+                            assert!(
+                                !Self::is_c_keyword(&ret_field_name),
+                                "{}: result struct `{}` synthesized field `{}` is a C/C++ keyword",
+                                def_file, result_name, ret_field_name
+                            );
+                            assert!(
+                                seen_fields.insert(ret_field_name.clone()),
+                                "{}: result struct `{}` has duplicate field `{}`",
+                                def_file, result_name, ret_field_name
+                            );
+                            ret.name = ret_field_name;
+                            result_fields.push(ret);
+                        }
+                        for out in out_fields {
+                            assert!(
+                                !Self::is_c_keyword(&out.name),
+                                "{}: result struct `{}` synthesized field `{}` is a C/C++ keyword",
+                                def_file, result_name, out.name
+                            );
+                            assert!(
+                                seen_fields.insert(out.name.clone()),
+                                "{}: result struct `{}` has duplicate field `{}`",
+                                def_file, result_name, out.name
+                            );
+                            result_fields.push(out);
+                        }
+                        let attrs = if result_fields.iter().all(is_copy_var) {
+                            vec!["Copy".to_owned()]
+                        } else {
+                            Vec::new()
+                        };
+                        let field_order = (0..result_fields.len()).map(FieldRef::Var).collect();
+                        new_structs.push(Struct {
+                            doc_comments: vec![format!(
+                                "Result returned by `{}::{}`.",
+                                api.name, func.name
+                            )],
+                            name: result_name.clone(),
+                            def_file: def_file.clone(),
+                            variables: result_fields,
+                            field_order,
+                            attributes: attrs,
+                            ..Default::default()
+                        });
+                        func.return_val = Some(Variable {
+                            vtype: VariableType::Regular,
+                            type_name: result_name,
+                            ..Variable::default()
+                        });
+                    }
+
+                    if func.doc_comments.is_empty() {
+                        func.doc_comments = src_docs;
+                    }
+                    func.function_args = args;
+                    func.projected_out_args = out_arg_names;
+                    func.func_type = FunctionType::Static;
+                }
+            }
+            def.structs.extend(new_structs);
+        }
+    }
+
     /// Second pass: resolve cross-file type kinds (enum/handle/empty-struct) on
     /// function args/returns and assign each function its C name.
     pub fn second_pass(api_defs: &mut [ApiDef], naming: &crate::naming::Naming) {
+        Self::resolve_struct_projections(api_defs);
+        Self::resolve_api_projections(api_defs);
         let mut enum_names = HashSet::new();
         let mut empty_structs = HashSet::new();
         let mut handle_types = HashSet::new();
@@ -2095,6 +2693,10 @@ impl ApiParser {
                 let mut guard_names: HashSet<String> = HashSet::new();
                 let mut paired_ends: HashSet<&str> = HashSet::new();
 
+                let borrowed_names: HashSet<String> = crate::vtable_host_gen::borrowed_structs(def, api_defs)
+                    .into_iter()
+                    .map(|s| s.name.clone())
+                    .collect();
                 for func in &api.functions {
                     assert!(
                         func.name != "ctx",
@@ -2237,8 +2839,9 @@ impl ApiParser {
 
                     if func.func_type != FunctionType::Manual && !func.is_c_only {
                         let has_shorthand = func.name.ends_with("_impl")
-                            && crate::c_gen::convenience_config_arg(func)
-                                .is_some_and(|cfg| cfg.has_default);
+                            && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| {
+                                cfg.has_default && !borrowed_names.contains(&cfg.type_name)
+                            });
                         if has_shorthand {
                             let base = func.name.strip_suffix("_impl").unwrap();
                             let short = crate::rust_gen::RustGen::rust_ident(base);
@@ -4309,6 +4912,303 @@ mod tests {
             "struct BarConfig { x: u32 }\n\
              api Foo { bar(cfg: BarConfig) }\n\
              #[vtable(\"flowi.svc.v1\")]\napi Svc { foo_bar_impl() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    fn struct_and_api_projection_expand_from_reference_defs() {
+        let mut upstream = ApiDef::default();
+        ApiParser::parse_string(
+            "struct Signal { clicked: bool }\n\
+             /// Shared widget settings.\n\
+             struct WidgetConfig {\n\
+                 /// Custom id.\n\
+                 id_override: String,\n\
+                 tab_index: i32,\n\
+                 theme_override: *const u8,\n\
+             }\n\
+             struct CheckboxConfig {\n\
+                 label_on_left: bool,\n\
+                 widget: WidgetConfig,\n\
+             }\n\
+             api Checkbox {\n\
+                 /// Draws a checkbox.\n\
+                 new_impl(label: String, checked: *bool, config: CheckboxConfig) -> Signal\n\
+             }\n\
+             api Text {\n\
+                 /// Draws text.\n\
+                 emit(text: String)\n\
+             }",
+            "upstream.def",
+            &mut upstream,
+        );
+        let mut plugin = ApiDef::default();
+        ApiParser::parse_string(
+            "struct PluginWidgetConfig from WidgetConfig {\n\
+                 omit theme_override\n\
+             }\n\
+             struct PluginCheckboxConfig from CheckboxConfig {\n\
+                 widget: PluginWidgetConfig,\n\
+             }\n\
+             #[vtable(\"flowi.widgets.v1\", prefix = \"fl_w1\")]\n\
+             api WidgetsV1 {\n\
+                 from Checkbox::new_impl as checkbox(\n\
+                     [out] checked,\n\
+                     config: PluginCheckboxConfig,\n\
+                 ) -> CheckboxResult\n\
+                 from Text::emit\n\
+             }",
+            "widgets_v1.def",
+            &mut plugin,
+        );
+        let mut defs = vec![upstream, plugin];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+        let plugin = &defs[1];
+
+        let pw = plugin
+            .structs
+            .iter()
+            .find(|s| s.name == "PluginWidgetConfig")
+            .expect("PluginWidgetConfig");
+        assert_eq!(pw.doc_comments, vec!["Shared widget settings."]);
+        assert_eq!(
+            pw.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            vec!["id_override", "tab_index"]
+        );
+        assert_eq!(pw.variables[0].doc_comments, vec!["Custom id."]);
+
+        let pc = plugin
+            .structs
+            .iter()
+            .find(|s| s.name == "PluginCheckboxConfig")
+            .expect("PluginCheckboxConfig");
+        assert_eq!(pc.variables[1].type_name, "PluginWidgetConfig");
+
+        let res = plugin
+            .structs
+            .iter()
+            .find(|s| s.name == "CheckboxResult")
+            .expect("CheckboxResult");
+        assert_eq!(
+            res.variables
+                .iter()
+                .map(|v| (v.name.as_str(), v.type_name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("signal", "Signal"), ("checked", "bool")]
+        );
+
+        let api = &plugin.apis[0];
+        let cb = &api.functions[0];
+        assert_eq!(cb.name, "checkbox");
+        assert_eq!(cb.doc_comments, vec!["Draws a checkbox."]);
+        assert!(!cb.function_args[1].pointer);
+        assert_eq!(cb.function_args[2].type_name, "PluginCheckboxConfig");
+        assert_eq!(cb.return_val.as_ref().unwrap().type_name, "CheckboxResult");
+
+        let emit = &api.functions[1];
+        assert_eq!(emit.name, "emit");
+        assert_eq!(emit.doc_comments, vec!["Draws text."]);
+        assert_eq!(emit.function_args[0].vtype, VariableType::Str);
+    }
+
+    #[test]
+    #[should_panic(expected = "only supported on #[vtable(...)]")]
+    fn api_projection_is_rejected_outside_vtable_blocks() {
+        resolved(
+            "api Base { ping() }\napi Direct { from Base::ping }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot omit unknown field `missing`")]
+    fn struct_projection_rejects_unknown_omit_field() {
+        resolved(
+            "struct Base { a: i32 }\nstruct Sub from Base { omit missing }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unresolved or cyclic struct projection")]
+    fn struct_projection_rejects_cycles() {
+        resolved(
+            "struct A from B {}\nstruct B from A {}",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be a mutable non-opaque value pointer")]
+    fn api_projection_rejects_non_mut_ptr_out_arg() {
+        resolved(
+            "api Base { f(x: *const i32) }\n#[vtable(\"test.v1\")]\napi Svc { from Base::f([out] x) -> R }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "without any [out] args")]
+    fn api_projection_rejects_result_struct_without_out_args() {
+        resolved(
+            "api Base { f(x: i32) }\n#[vtable(\"test.v1\")]\napi Svc { from Base::f -> R }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    fn struct_projection_accepts_field_starting_with_omit() {
+        let def = resolved(
+            "struct Base { omit_header: bool, count: i32 }\n\
+             struct Sub from Base { omit_header: i32 }",
+            "ok.def",
+        );
+        let sub = def.structs.iter().find(|s| s.name == "Sub").unwrap();
+        assert_eq!(sub.variables[0].name, "omit_header");
+        assert_eq!(sub.variables[0].type_name, "i32");
+    }
+
+    #[test]
+    fn api_projection_followed_by_slot_starting_with_as() {
+        let def = resolved(
+            "api Base { ping()\n assign() }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc {\n\
+                 from Base::ping\n\
+                 assign()\n\
+             }",
+            "ok.def",
+        );
+        let names: Vec<&str> = def.apis[1]
+            .functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ping", "assign"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "must be a mutable non-opaque value pointer")]
+    fn api_projection_rejects_local_opaque_out_arg() {
+        resolved(
+            "#[attributes(Opaque)]\nstruct App {}\n\
+             api Base { f(app: *App) }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc { from Base::f([out] app) -> R }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "omits all fields")]
+    fn struct_projection_rejects_omitting_all_fields() {
+        resolved(
+            "struct Base { only: i32 }\nstruct Sub from Base { omit only }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "opaque, a handle, or has function/union fields")]
+    fn struct_projection_rejects_opaque_source() {
+        resolved(
+            "#[attributes(Opaque)]\nstruct Opaque {}\nstruct Sub from Opaque {}",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    fn api_projection_omits_copy_for_non_copy_result_field() {
+        let def = resolved(
+            "struct NonCopy { x: i32 }\n\
+             api Base { f(out: *NonCopy) }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc { from Base::f([out] out) -> Res }",
+            "ok.def",
+        );
+        let res = def.structs.iter().find(|s| s.name == "Res").unwrap();
+        assert!(!res.has_attribute("Copy"));
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported slot semantics")]
+    fn api_projection_rejects_retained_source_slot() {
+        resolved(
+            "api Base { [retained] f(x: *const i32) }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc { from Base::f }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate projection source")]
+    fn api_projection_rejects_duplicate_source_slots() {
+        let mut a = ApiDef::default();
+        ApiParser::parse_string("api Base { ping() }", "a.def", &mut a);
+        let mut b = ApiDef::default();
+        ApiParser::parse_string("api Base { ping() }", "b.def", &mut b);
+        let mut defs = vec![a, b];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+    }
+
+    #[test]
+    #[should_panic(expected = "is ambiguous across")]
+    fn struct_projection_rejects_ambiguous_source() {
+        let mut a = ApiDef::default();
+        ApiParser::parse_string("struct Base { x: i32 }", "a.def", &mut a);
+        let mut b = ApiDef::default();
+        ApiParser::parse_string("struct Base { x: i32 }", "b.def", &mut b);
+        let mut c = ApiDef::default();
+        ApiParser::parse_string("struct Sub from Base {}", "c.def", &mut c);
+        let mut defs = vec![a, b, c];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+    }
+
+    #[test]
+    #[should_panic(expected = "is ambiguous across")]
+    fn struct_projection_rejects_duplicate_pending_source() {
+        let mut a = ApiDef::default();
+        ApiParser::parse_string("struct Base { x: i32 }", "a.def", &mut a);
+        let mut b = ApiDef::default();
+        ApiParser::parse_string("struct Target from Base {}", "b.def", &mut b);
+        let mut c = ApiDef::default();
+        ApiParser::parse_string("struct Other { y: i32 }\nstruct Base from Other {}", "c.def", &mut c);
+        let mut defs = vec![a, b, c];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported slot semantics")]
+    fn api_projection_rejects_status_source_slot() {
+        resolved(
+            "api Base { [status] open() -> bool }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc { from Base::open }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is a C/C++ keyword")]
+    fn api_projection_rejects_c_keyword_result_field() {
+        resolved(
+            "struct Default { x: i32 }\n\
+             api Base { f(a: *i32) -> Default }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc { from Base::f([out] a) -> Res }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "parameter cannot be named `ctx`")]
+    fn api_projection_rejects_ctx_out_arg() {
+        resolved(
+            "api Base { f(ctx: *i32) }\n\
+             #[vtable(\"test.v1\")]\n\
+             api Svc { from Base::f([out] ctx) -> Res }",
             "bad.def",
         );
     }

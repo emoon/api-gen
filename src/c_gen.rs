@@ -801,6 +801,22 @@ impl Cgen {
             f,
             "// every slot must return ABI-valid values (valid bools and in-range enum discriminants)."
         )?;
+        writeln!(
+            f,
+            "// Caller contract: the table, any copies of it, and ctx are valid only for the"
+        )?;
+        writeln!(
+            f,
+            "// host-provided lifetime. Pass ctx paired with this vtable, keep calls serialized,"
+        )?;
+        writeln!(
+            f,
+            "// non-reentrant, and on the owning thread, pass readable immutable FlString views"
+        )?;
+        writeln!(
+            f,
+            "// valid for the call, and pass ABI-valid bools and in-range enum discriminants."
+        )?;
         writeln!(f, "typedef struct {} {{", struct_name)?;
         writeln!(f, "    void* ctx;")?;
         for func in &api.functions {
