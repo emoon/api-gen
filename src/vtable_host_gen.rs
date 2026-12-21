@@ -320,6 +320,119 @@ fn borrowed_is_copy(
     ok
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BorrowedDefault {
+    None,
+    Derive,
+    ZeroedFields,
+}
+
+fn borrowed_default_kind(
+    name: &str,
+    types: &TypeIndex<'_>,
+    borrowed: &HashSet<&str>,
+    visiting: &mut HashSet<String>,
+) -> BorrowedDefault {
+    let Some(sdef) = types.structs.get(name) else {
+        return BorrowedDefault::None;
+    };
+    if !visiting.insert(name.to_owned()) {
+        return BorrowedDefault::None;
+    }
+    let mut needs_zeroed = false;
+    for v in &sdef.variables {
+        if v.pointer || v.const_pointer || v.array.is_some() {
+            visiting.remove(name);
+            return BorrowedDefault::None;
+        }
+        match v.vtype {
+            VariableType::Str => {}
+            VariableType::Primitive if v.type_name != "void" => {}
+            VariableType::Regular if borrowed.contains(v.type_name.as_str()) => {
+                match borrowed_default_kind(&v.type_name, types, borrowed, visiting) {
+                    BorrowedDefault::Derive => {}
+                    BorrowedDefault::ZeroedFields => needs_zeroed = true,
+                    BorrowedDefault::None => {
+                        visiting.remove(name);
+                        return BorrowedDefault::None;
+                    }
+                }
+            }
+            VariableType::Regular => {
+                if types
+                    .structs
+                    .get(v.type_name.as_str())
+                    .is_some_and(|s| s.has_attribute("Default"))
+                {
+                    continue;
+                }
+                let mut z_visiting = HashSet::new();
+                if !types.enums.contains_key(v.type_name.as_str())
+                    && types.is_zero_safe(v, &mut z_visiting)
+                {
+                    needs_zeroed = true;
+                } else {
+                    visiting.remove(name);
+                    return BorrowedDefault::None;
+                }
+            }
+            _ => {
+                visiting.remove(name);
+                return BorrowedDefault::None;
+            }
+        }
+    }
+    visiting.remove(name);
+    if needs_zeroed {
+        BorrowedDefault::ZeroedFields
+    } else {
+        BorrowedDefault::Derive
+    }
+}
+
+fn write_borrowed_default_impl<W: Write>(
+    f: &mut W,
+    raw: &str,
+    sdef: &Struct,
+    borrowed: &HashSet<&str>,
+    types: &TypeIndex<'_>,
+) -> io::Result<()> {
+    writeln!(f, "impl Default for {}<'_> {{", sdef.name)?;
+    writeln!(f, "    fn default() -> Self {{")?;
+    writeln!(f, "        Self {{")?;
+    for var in &sdef.variables {
+        let field = RustGen::rust_ident(&var.name);
+        if var.vtype == VariableType::Str {
+            writeln!(f, "            {field}: \"\",")?;
+        } else if var.vtype == VariableType::Primitive {
+            writeln!(f, "            {field}: Default::default(),")?;
+        } else if var.vtype == VariableType::Regular && borrowed.contains(var.type_name.as_str()) {
+            writeln!(f, "            {field}: {}::default(),", var.type_name)?;
+        } else if types
+            .structs
+            .get(var.type_name.as_str())
+            .is_some_and(|s| s.has_attribute("Default"))
+        {
+            writeln!(f, "            {field}: {raw}::{}::default(),", var.type_name)?;
+        } else {
+            writeln!(
+                f,
+                "            // SAFETY: api_gen verified `{raw}::{}` is zero-inhabited (no void, opaque, or zero-less enums).",
+                var.type_name
+            )?;
+            writeln!(
+                f,
+                "            {field}: unsafe {{ core::mem::zeroed() }},"
+            )?;
+        }
+    }
+    writeln!(f, "        }}")?;
+    writeln!(f, "    }}")?;
+    writeln!(f, "}}")?;
+    writeln!(f)?;
+    Ok(())
+}
+
 pub(crate) fn write_borrowed_struct<W: Write>(
     f: &mut W,
     raw: &str,
@@ -330,9 +443,18 @@ pub(crate) fn write_borrowed_struct<W: Write>(
 ) -> io::Result<()> {
     let types = TypeIndex::build(all_defs);
     let all_copy = borrowed_is_copy(&sdef.name, &types, borrowed, &mut HashSet::new());
+    let default_kind = borrowed_default_kind(&sdef.name, &types, borrowed, &mut HashSet::new());
     RustGen::write_comment(f, &sdef.doc_comments, 0)?;
+    let mut derives = Vec::new();
     if all_copy {
-        writeln!(f, "#[derive(Copy, Clone)]")?;
+        derives.push("Copy");
+        derives.push("Clone");
+    }
+    if default_kind == BorrowedDefault::Derive {
+        derives.push("Default");
+    }
+    if !derives.is_empty() {
+        writeln!(f, "#[derive({})]", derives.join(", "))?;
     }
     writeln!(f, "pub struct {}<'a> {{", sdef.name)?;
     for var in &sdef.variables {
@@ -348,6 +470,10 @@ pub(crate) fn write_borrowed_struct<W: Write>(
     }
     writeln!(f, "}}")?;
     writeln!(f)?;
+
+    if default_kind == BorrowedDefault::ZeroedFields {
+        write_borrowed_default_impl(f, raw, sdef, borrowed, &types)?;
+    }
 
     writeln!(f, "impl {}<'_> {{", sdef.name)?;
     writeln!(f, "    #[inline]")?;
@@ -430,7 +556,8 @@ fn internal_prefix(func: &Function) -> String {
     }
     let mut prefix = "_fl_".to_owned();
     let suffixes = [
-        "ctx", "adapter", "result", "value", "payload", "drop_err", "hook", "hook_err", "fb",
+        "ctx", "adapter", "host", "fallback", "result", "value", "payload", "drop_err", "hook",
+        "hook_err", "fb",
     ];
     while suffixes
         .iter()
@@ -686,6 +813,77 @@ fn generate_api_host<W: Write>(
     writeln!(f, "        }};")?;
     writeln!(f, "        f(&vtable)")?;
     writeln!(f, "    }}")?;
+    writeln!(f)?;
+    writeln!(f, "    /// # Safety")?;
+    writeln!(
+        f,
+        "    /// When non-null, `ctx` must point to a live `Self` for serialized, non-reentrant,"
+    )?;
+    writeln!(f, "    /// same-thread calls.")?;
+    writeln!(f, "    unsafe fn dispatch<R>(")?;
+    writeln!(f, "        ctx: *mut core::ffi::c_void,")?;
+    writeln!(f, "        slot: &'static str,")?;
+    writeln!(f, "        fallback: R,")?;
+    writeln!(f, "        call: impl FnOnce(&mut H) -> R,")?;
+    writeln!(f, "    ) -> R {{")?;
+    writeln!(f, "        if ctx.is_null() {{")?;
+    writeln!(f, "            return fallback;")?;
+    writeln!(f, "        }}")?;
+    writeln!(
+        f,
+        "        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+    )?;
+    writeln!(
+        f,
+        "            // SAFETY: caller guarantees non-null `ctx` points to a live `Self` for serialized, non-reentrant, same-thread calls."
+    )?;
+    writeln!(
+        f,
+        "            let adapter = unsafe {{ &mut *ctx.cast::<Self>() }};"
+    )?;
+    writeln!(f, "            if !adapter.policy.allow_call(slot) {{")?;
+    writeln!(f, "                return None;")?;
+    writeln!(f, "            }}")?;
+    writeln!(f, "            Some(call(&mut adapter.host))")?;
+    writeln!(f, "        }}));")?;
+    writeln!(f, "        match result {{")?;
+    writeln!(f, "            Ok(Some(value)) => value,")?;
+    writeln!(f, "            Ok(None) => fallback,")?;
+    writeln!(f, "            Err(payload) => {{")?;
+    writeln!(f, "                Self::drop_swallowing_panic(payload);")?;
+    writeln!(
+        f,
+        "                let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+    )?;
+    writeln!(
+        f,
+        "                    // SAFETY: `result` unwound before returning, so no borrow of `Self` remains; caller guarantees exclusivity."
+    )?;
+    writeln!(
+        f,
+        "                    let adapter = unsafe {{ &mut *ctx.cast::<Self>() }};"
+    )?;
+    writeln!(f, "                    adapter.policy.on_panic(slot);")?;
+    writeln!(f, "                }}));")?;
+    writeln!(f, "                if let Err(hook_err) = hook {{")?;
+    writeln!(
+        f,
+        "                    Self::drop_swallowing_panic(hook_err);"
+    )?;
+    writeln!(f, "                }}")?;
+    writeln!(f, "                fallback")?;
+    writeln!(f, "            }}")?;
+    writeln!(f, "        }}")?;
+    writeln!(f, "    }}")?;
+    writeln!(f)?;
+    writeln!(f, "    fn drop_swallowing_panic<T>(value: T) {{")?;
+    writeln!(
+        f,
+        "        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {{"
+    )?;
+    writeln!(f, "            core::mem::forget(err);")?;
+    writeln!(f, "        }}")?;
+    writeln!(f, "    }}")?;
 
     for func in &api.functions {
         let tramp = format!("trampoline_{}", func.name);
@@ -715,76 +913,24 @@ fn generate_api_host<W: Write>(
             "    unsafe extern \"C\" fn {tramp}({}){ret_suffix} {{",
             raw_params.join(", ")
         )?;
-        writeln!(f, "        if {pfx}ctx.is_null() {{")?;
-        writeln!(f, "            return ")?;
-        write_fallback_expr(f, raw, func, "                ", &pfx)?;
-        writeln!(f, "            ;")?;
-        writeln!(f, "        }}")?;
+        writeln!(f, "        let {pfx}fallback = {{")?;
+        write_fallback_expr(f, raw, func, "            ", &pfx)?;
+        writeln!(f, "        }};")?;
         writeln!(
             f,
-            "        let {pfx}result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+            "        // SAFETY: forwarded from `{tramp}`'s contract (`{pfx}ctx` matches `Self::with_vtable`)."
         )?;
         writeln!(
             f,
-            "            // SAFETY: `with_vtable` requires `{pfx}ctx` to point to a live `Self` for serialized, non-reentrant, same-thread calls."
-        )?;
-        writeln!(
-            f,
-            "            let {pfx}adapter = unsafe {{ &mut *{pfx}ctx.cast::<Self>() }};"
-        )?;
-        writeln!(
-            f,
-            "            if !{pfx}adapter.policy.allow_call(\"{}\") {{",
+            "        unsafe {{ Self::dispatch({pfx}ctx, \"{}\", {pfx}fallback, |{pfx}host| {{",
             func.name
         )?;
-        writeln!(f, "                return ")?;
-        write_fallback_expr(f, raw, func, "                    ", &pfx)?;
-        writeln!(f, "                ;")?;
-        writeln!(f, "            }}")?;
         writeln!(
             f,
-            "            {pfx}adapter.host.{method}({})",
+            "            {pfx}host.{method}({})",
             call_args.join(", ")
         )?;
-        writeln!(f, "        }}));")?;
-        writeln!(f, "        match {pfx}result {{")?;
-        writeln!(f, "            Ok({pfx}value) => {pfx}value,")?;
-        writeln!(f, "            Err({pfx}payload) => {{")?;
-        writeln!(
-            f,
-            "                if let Err({pfx}drop_err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop({pfx}payload))) {{"
-        )?;
-        writeln!(f, "                    core::mem::forget({pfx}drop_err);")?;
-        writeln!(f, "                }}")?;
-        writeln!(
-            f,
-            "                let {pfx}hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
-        )?;
-        writeln!(
-            f,
-            "                    // SAFETY: `{pfx}result` unwound before returning, so no borrow of `Self` remains; `with_vtable` guarantees exclusivity."
-        )?;
-        writeln!(
-            f,
-            "                    let {pfx}adapter = unsafe {{ &mut *{pfx}ctx.cast::<Self>() }};"
-        )?;
-        writeln!(
-            f,
-            "                    {pfx}adapter.policy.on_panic(\"{}\");",
-            func.name
-        )?;
-        writeln!(f, "                }}));")?;
-        writeln!(f, "                if let Err({pfx}hook_err) = {pfx}hook {{")?;
-        writeln!(
-            f,
-            "                    if let Err({pfx}drop_err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop({pfx}hook_err))) {{"
-        )?;
-        writeln!(f, "                        core::mem::forget({pfx}drop_err);")?;
-        writeln!(f, "                    }}")?;
-        writeln!(f, "                }}")?;
-        write_fallback_expr(f, raw, func, "                ", &pfx)?;
-        writeln!(f, "            }}")?;
-        writeln!(f, "        }}")?;
+        writeln!(f, "        }}) }}")?;
         writeln!(f, "    }}")?;
     }
 
@@ -795,11 +941,27 @@ fn generate_api_host<W: Write>(
 
 /// Emits `<dir>/<def>.rs` for a def containing at least one `#[vtable(...)]` API.
 /// Returns `true` if a file was written.
+#[cfg(test)]
 pub fn generate(
     dir: &str,
     api_def: &ApiDef,
     all_defs: &[ApiDef],
     raw_path: &str,
+    script: &str,
+    doc_refs: &DocRefs,
+) -> io::Result<bool> {
+    generate_with_shared(dir, api_def, all_defs, raw_path, None, script, doc_refs)
+}
+
+/// Emits `<dir>/<def>.rs` for a def containing at least one `#[vtable(...)]` API.
+/// When `shared_path` is `Some(path)`, re-exports borrowed config structs from
+/// `<path>::<def>` instead of emitting duplicate definitions. Returns `true` if written.
+pub fn generate_with_shared(
+    dir: &str,
+    api_def: &ApiDef,
+    all_defs: &[ApiDef],
+    raw_path: &str,
+    shared_path: Option<&str>,
     script: &str,
     doc_refs: &DocRefs,
 ) -> io::Result<bool> {
@@ -817,8 +979,21 @@ pub fn generate(
     let b_names: HashSet<&str> = b_structs.iter().map(|s| s.name.as_str()).collect();
     assert_no_raw_str_structs(api_def, all_defs, &b_names);
     let mut body = Vec::new();
-    for sdef in &b_structs {
-        write_borrowed_struct(&mut body, raw_path, sdef, &b_names, true, all_defs)?;
+    if let Some(path) = shared_path {
+        if !b_structs.is_empty() {
+            let names: Vec<&str> = b_structs.iter().map(|s| s.name.as_str()).collect();
+            writeln!(
+                body,
+                "pub use {path}::{}::{{{}}};",
+                api_def.base_filename,
+                names.join(", ")
+            )?;
+            writeln!(body)?;
+        }
+    } else {
+        for sdef in &b_structs {
+            write_borrowed_struct(&mut body, raw_path, sdef, &b_names, true, all_defs)?;
+        }
     }
     for api in vtables {
         generate_api_host(&mut body, raw_path, api, &types, &b_names)?;
@@ -1279,7 +1454,7 @@ fn exercises_adapter_end_to_end() {{
         assert!(out.contains("fn trampoline_type("), "{out}");
         assert!(!out.contains("trampoline_r#type"), "{out}");
         assert!(out.contains("_fl_ctx: *mut core::ffi::c_void"), "{out}");
-        assert!(out.contains("let _fl_adapter ="), "{out}");
+        assert!(out.contains("Self::dispatch(_fl_ctx, \"type\", _fl_fallback, |_fl_host|"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1309,8 +1484,50 @@ fn exercises_adapter_end_to_end() {{
         .unwrap();
         let out = std::fs::read_to_string(dir.join("pfx.rs")).unwrap();
         assert!(out.contains("_fl__ctx: *mut core::ffi::c_void"), "{out}");
-        assert!(out.contains("let _fl__adapter ="), "{out}");
-        assert!(out.contains("_fl__adapter.host.draw(_fl_ctx, _fl_adapter)"), "{out}");
+        assert!(out.contains("Self::dispatch(_fl__ctx, \"draw\", _fl__fallback, |_fl__host|"), "{out}");
+        assert!(out.contains("_fl__host.draw(_fl_ctx, _fl_adapter)"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_adapter_reuses_shared_default_configs_and_single_dispatch_helper() {
+        let dir = std::env::temp_dir().join(format!("api_gen_vtable_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc_dir = dir.join("svc");
+        let facade_dir = dir.join("facade");
+        let host_dir = dir.join("host");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        std::fs::write(
+            svc_dir.join("widgets.def"),
+            "#[attributes(Copy)]\n\
+             struct Cfg { label: String, step: f32 }\n\
+             #[vtable(\"test.widgets.v1\")]\n\
+             api Widgets {\n\
+                 draw_a(cfg: Cfg) -> i32\n\
+                 draw_b(cfg: Cfg) -> i32\n\
+             }\n",
+        )
+        .unwrap();
+        generate(&Config {
+            naming: Naming::new("Fl", "fl"),
+            api_dir: svc_dir,
+            facade_dir: Some(facade_dir.clone()),
+            facade_raw_path: Some("crate::abi".to_owned()),
+            vtable_host_dir: Some(host_dir.clone()),
+            vtable_host_raw_path: Some("crate::abi".to_owned()),
+            vtable_host_shared_path: Some("crate::service_api".to_owned()),
+            gen_script: Some("test".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let facade_rs = std::fs::read_to_string(facade_dir.join("widgets.rs")).unwrap();
+        let host_rs = std::fs::read_to_string(host_dir.join("widgets.rs")).unwrap();
+        assert!(facade_rs.contains("#[derive(Copy, Clone, Default)]"), "{facade_rs}");
+        assert!(facade_rs.contains("pub(crate) unsafe fn from_raw"), "{facade_rs}");
+        assert!(host_rs.contains("pub use crate::service_api::widgets::{Cfg};"), "{host_rs}");
+        assert!(!host_rs.contains("pub struct Cfg"), "{host_rs}");
+        assert_eq!(host_rs.matches("unsafe fn dispatch<R>(").count(), 1, "{host_rs}");
+        assert_eq!(host_rs.matches("fn drop_swallowing_panic<T>(").count(), 1, "{host_rs}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -148,6 +148,11 @@ pub struct Config {
     /// Rust path under which generated host adapters (`vtable_host_dir`) name the raw
     /// bindings, e.g. `Some("crate::sys")`. None keeps `crate`.
     pub vtable_host_raw_path: Option<String>,
+    /// Rust module root holding the façade's borrowed `#[vtable]` config structs, e.g.
+    /// `Some("crate::service_api")`. When set, `facade_dir` emits `pub(crate) unsafe fn
+    /// from_raw` on those structs and `vtable_host_dir` re-exports
+    /// `<path>::<def>::<Struct>` instead of emitting duplicate types.
+    pub vtable_host_shared_path: Option<String>,
     /// Rust path of the guard function (`crate::frame_thread::frame_thread_guard`) every façade
     /// forwarder of a `#[frame_context]` api block calls first, as
     /// `let _frame = <path>("<Block>::<fn>");`. It takes the entry-point name and returns a
@@ -247,6 +252,12 @@ pub struct Config {
     /// mirror of a full C API wants it; a consumer whose defs are 1:1 with its Rust
     /// surface leaves it off so an orphaned binding is a warning.
     pub rust_allow_dead_code: bool,
+    /// When non-empty, only emit raw Rust modules (`rust_dir` and its `mod.rs`) whose
+    /// base filename is listed here. C headers, exports, and type resolution are unaffected.
+    pub rust_only: Vec<String>,
+    /// Raw Rust module base filenames to omit from `rust_dir` and its `mod.rs`.
+    /// C headers, exports, and type resolution are unaffected.
+    pub rust_exclude: Vec<String>,
 }
 
 fn gen_script(cfg: &Config) -> &str {
@@ -451,10 +462,21 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
         }
     }
 
+    let rust_emitted: Vec<&ApiDef> = emitted
+        .iter()
+        .copied()
+        .filter(|def| {
+            let name = &def.base_filename;
+            let included = cfg.rust_only.is_empty() || cfg.rust_only.iter().any(|n| n == name);
+            let excluded = cfg.rust_exclude.iter().any(|n| n == name);
+            included && !excluded
+        })
+        .collect();
+
     if let Some(rust_dir) = &cfg.rust_dir {
         RustGen::generate_mod_file(
             utf8(rust_dir)?,
-            &emitted,
+            &rust_emitted,
             cfg.rust_allow_dead_code,
             &read_modules,
             cfg.read_test_feature.as_deref(),
@@ -478,18 +500,23 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
     let mut vtable_host_modules: Vec<String> = Vec::new();
     for api_def in &emitted {
         if let Some(rust_dir) = &cfg.rust_dir {
-            RustGen::generate(
-                utf8(rust_dir)?,
-                api_def,
-                &registry,
-                gen_script(cfg),
-                cfg.rust_root.as_deref().unwrap_or("crate"),
-                &doc_refs,
-            )
-            .map_err(io(
-                &format!("writing Rust for {} into", api_def.base_filename),
-                rust_dir,
-            ))?;
+            if rust_emitted
+                .iter()
+                .any(|d| d.base_filename == api_def.base_filename)
+            {
+                RustGen::generate(
+                    utf8(rust_dir)?,
+                    api_def,
+                    &registry,
+                    gen_script(cfg),
+                    cfg.rust_root.as_deref().unwrap_or("crate"),
+                    &doc_refs,
+                )
+                .map_err(io(
+                    &format!("writing Rust for {} into", api_def.base_filename),
+                    rust_dir,
+                ))?;
+            }
         }
         // A service def with an unclassifiable slot hard-fails here by design.
         if let Some(wrapper_dir) = &cfg.service_wrapper_dir {
@@ -512,13 +539,14 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
             }
         }
         if let Some(facade) = &cfg.facade_dir {
-            if RustGen::generate_facade_with_defs(
+            if RustGen::generate_facade_with_shared(
                 utf8(facade)?,
                 api_def,
                 &api_defs,
                 gen_script(cfg),
                 cfg.facade_frame_guard.as_deref(),
                 cfg.facade_raw_path.as_deref().unwrap_or("flowi_sys"),
+                cfg.vtable_host_shared_path.is_some(),
                 &doc_refs,
             )
             .map_err(io(
@@ -529,11 +557,12 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
             }
         }
         if let Some(host_dir) = &cfg.vtable_host_dir {
-            if vtable_host_gen::generate(
+            if vtable_host_gen::generate_with_shared(
                 utf8(host_dir)?,
                 api_def,
                 &api_defs,
                 cfg.vtable_host_raw_path.as_deref().unwrap_or("crate"),
+                cfg.vtable_host_shared_path.as_deref(),
                 gen_script(cfg),
                 &doc_refs,
             )
@@ -758,6 +787,7 @@ mod tests {
             facade_raw_path: None,
             vtable_host_dir: None,
             vtable_host_raw_path: None,
+            vtable_host_shared_path: None,
             facade_frame_guard: None,
             service_wrapper_dir: Some(wrapper_dir.clone()),
             service_wrapper_raw_path: None,
@@ -784,6 +814,8 @@ mod tests {
             test_arena: None,
             gen_script: None,
             rust_allow_dead_code: false,
+            rust_only: Vec::new(),
+            rust_exclude: Vec::new(),
         })
         .expect("wrapper-only generation");
         assert_eq!(summary.modules, 1);
@@ -1121,5 +1153,45 @@ mod tests {
         let symbols = export_symbols(&crate::pairing::as_refs(&api_defs), &[]).expect("symbols");
         assert!(symbols.contains("fl_direct_ping"));
         assert!(!symbols.iter().any(|s| s.contains("text")));
+    }
+
+    #[test]
+    fn rust_only_and_rust_exclude_filter_only_rust_dir() {
+        let root = std::env::temp_dir().join(format!("api_gen_rust_filter_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let api_dir = root.join("api");
+        let only_dir = root.join("only");
+        let excl_dir = root.join("excl");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(api_dir.join("alpha.def"), "struct Alpha { x: u32 }").unwrap();
+        std::fs::write(api_dir.join("beta.def"), "struct Beta { y: u32 }").unwrap();
+
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir: api_dir.clone(),
+            rust_dir: Some(only_dir.clone()),
+            rust_only: vec!["alpha".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(only_dir.join("alpha.rs").is_file());
+        assert!(!only_dir.join("beta.rs").exists());
+        let only_mod = std::fs::read_to_string(only_dir.join("mod.rs")).unwrap();
+        assert!(only_mod.contains("pub mod alpha;") && !only_mod.contains("beta"));
+
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir,
+            rust_dir: Some(excl_dir.clone()),
+            rust_exclude: vec!["alpha".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!excl_dir.join("alpha.rs").exists());
+        assert!(excl_dir.join("beta.rs").is_file());
+        let excl_mod = std::fs::read_to_string(excl_dir.join("mod.rs")).unwrap();
+        assert!(!excl_mod.contains("alpha") && excl_mod.contains("pub mod beta;"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

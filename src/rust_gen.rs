@@ -2972,6 +2972,7 @@ impl RustGen {
         )
     }
 
+    #[cfg(test)]
     pub fn generate_facade_with_defs(
         fl_ui_gen_dir: &str,
         api_def: &ApiDef,
@@ -2979,6 +2980,29 @@ impl RustGen {
         script: &str,
         frame_guard: Option<&str>,
         raw: &str,
+        doc_refs: &crate::doc_refs::DocRefs,
+    ) -> io::Result<bool> {
+        Self::generate_facade_with_shared(
+            fl_ui_gen_dir,
+            api_def,
+            all_defs,
+            script,
+            frame_guard,
+            raw,
+            false,
+            doc_refs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_facade_with_shared(
+        fl_ui_gen_dir: &str,
+        api_def: &ApiDef,
+        all_defs: &[ApiDef],
+        script: &str,
+        frame_guard: Option<&str>,
+        raw: &str,
+        emit_vtable_from_raw: bool,
         doc_refs: &crate::doc_refs::DocRefs,
     ) -> io::Result<bool> {
         // A `#[attributes(service)]` block has no direct-link façade: the
@@ -3029,7 +3053,7 @@ impl RustGen {
                 raw,
                 sdef,
                 &vtable_borrowed_names,
-                false,
+                emit_vtable_from_raw,
                 all_defs,
             )?;
         }
