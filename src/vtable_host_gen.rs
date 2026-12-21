@@ -556,8 +556,8 @@ fn internal_prefix(func: &Function) -> String {
     }
     let mut prefix = "_fl_".to_owned();
     let suffixes = [
-        "ctx", "adapter", "host", "fallback", "result", "value", "payload", "drop_err", "hook",
-        "hook_err", "fb",
+        "ctx", "adapter", "host", "fallback", "call", "result", "value", "payload", "drop_err",
+        "hook", "hook_err", "fb",
     ];
     while suffixes
         .iter()
@@ -916,21 +916,22 @@ fn generate_api_host<W: Write>(
         writeln!(f, "        let {pfx}fallback = {{")?;
         write_fallback_expr(f, raw, func, "            ", &pfx)?;
         writeln!(f, "        }};")?;
+        writeln!(f, "        let {pfx}call = |{pfx}host: &mut H| {{")?;
+        writeln!(
+            f,
+            "            {pfx}host.{method}({})",
+            call_args.join(", ")
+        )?;
+        writeln!(f, "        }};")?;
         writeln!(
             f,
             "        // SAFETY: forwarded from `{tramp}`'s contract (`{pfx}ctx` matches `Self::with_vtable`)."
         )?;
         writeln!(
             f,
-            "        unsafe {{ Self::dispatch({pfx}ctx, \"{}\", {pfx}fallback, |{pfx}host| {{",
+            "        unsafe {{ Self::dispatch({pfx}ctx, \"{}\", {pfx}fallback, {pfx}call) }}",
             func.name
         )?;
-        writeln!(
-            f,
-            "            {pfx}host.{method}({})",
-            call_args.join(", ")
-        )?;
-        writeln!(f, "        }}) }}")?;
         writeln!(f, "    }}")?;
     }
 
@@ -1454,7 +1455,7 @@ fn exercises_adapter_end_to_end() {{
         assert!(out.contains("fn trampoline_type("), "{out}");
         assert!(!out.contains("trampoline_r#type"), "{out}");
         assert!(out.contains("_fl_ctx: *mut core::ffi::c_void"), "{out}");
-        assert!(out.contains("Self::dispatch(_fl_ctx, \"type\", _fl_fallback, |_fl_host|"), "{out}");
+        assert!(out.contains("Self::dispatch(_fl_ctx, \"type\", _fl_fallback, _fl_call)"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1484,7 +1485,7 @@ fn exercises_adapter_end_to_end() {{
         .unwrap();
         let out = std::fs::read_to_string(dir.join("pfx.rs")).unwrap();
         assert!(out.contains("_fl__ctx: *mut core::ffi::c_void"), "{out}");
-        assert!(out.contains("Self::dispatch(_fl__ctx, \"draw\", _fl__fallback, |_fl__host|"), "{out}");
+        assert!(out.contains("Self::dispatch(_fl__ctx, \"draw\", _fl__fallback, _fl__call)"), "{out}");
         assert!(out.contains("_fl__host.draw(_fl_ctx, _fl_adapter)"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
