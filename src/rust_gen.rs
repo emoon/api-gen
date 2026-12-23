@@ -54,6 +54,11 @@ impl LooseSymbolSurface<'_> {
     }
 }
 
+pub(crate) struct VtableScopeNames {
+    pub(crate) borrowed_shorthand: bool,
+    pub(crate) closure_base: String,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct LoweredArgs {
     params: Vec<String>,
@@ -1844,6 +1849,36 @@ impl RustGen {
         count
     }
 
+    fn write_facade_method_header<W: Write>(
+        f: &mut W,
+        method: &str,
+        params: &str,
+        extra_type_param: Option<&str>,
+        ret_ty: Option<&str>,
+    ) -> io::Result<()> {
+        // A forwarder's arity is the C prototype's, so clippy's argument-count advice
+        // has nothing to act on here - the fix would be an IDL change, not a codegen one.
+        if Self::param_count(params) > CLIPPY_MAX_ARGS {
+            writeln!(f, "    #[allow(clippy::too_many_arguments)]")?;
+        }
+        writeln!(f, "    #[inline]")?;
+        let has_id = params.contains(LAYOUT_ID_PARAM_TY);
+        let generics = match (has_id, extra_type_param) {
+            (true, Some(tp)) => format!("<'id, {tp}>"),
+            (true, None) => "<'id>".to_owned(),
+            (false, Some(tp)) => format!("<{tp}>"),
+            (false, None) => String::new(),
+        };
+        match ret_ty {
+            None => writeln!(f, "    pub fn {}{}({}) {{", method, generics, params),
+            Some(ret) => writeln!(
+                f,
+                "    pub fn {}{}({}) -> {} {{",
+                method, generics, params, ret
+            ),
+        }
+    }
+
     /// Shared skeleton of every generated façade method: `#[inline]`, the
     /// `pub fn <method>(<params>)[ -> <ret>]` signature line, body for the braced
     /// block's contents, closing brace.
@@ -1856,25 +1891,7 @@ impl RustGen {
         ret_ty: Option<&str>,
         body: impl FnOnce(&mut W) -> io::Result<()>,
     ) -> io::Result<()> {
-        // A forwarder's arity is the C prototype's, so clippy's argument-count advice
-        // has nothing to act on here - the fix would be an IDL change, not a codegen one.
-        if Self::param_count(params) > CLIPPY_MAX_ARGS {
-            writeln!(f, "    #[allow(clippy::too_many_arguments)]")?;
-        }
-        writeln!(f, "    #[inline]")?;
-        let lifetimes = if params.contains(LAYOUT_ID_PARAM_TY) {
-            "<'id>"
-        } else {
-            ""
-        };
-        match ret_ty {
-            None => writeln!(f, "    pub fn {}{}({}) {{", method, lifetimes, params)?,
-            Some(ret) => writeln!(
-                f,
-                "    pub fn {}{}({}) -> {} {{",
-                method, lifetimes, params, ret
-            )?,
-        }
+        Self::write_facade_method_header(f, method, params, None, ret_ty)?;
         for line in pre {
             writeln!(f, "        {}", line)?;
         }
@@ -2794,20 +2811,425 @@ impl RustGen {
         Ok(())
     }
 
-    pub(crate) fn vtable_scope_guard_name(api: &Api, begin_fn: &Function) -> String {
-        let base = begin_fn
-            .name
-            .strip_suffix("_impl")
-            .unwrap_or(&begin_fn.name);
+    pub(crate) fn has_vtable_default_shorthand(
+        func: &Function,
+        borrowed_configs: &std::collections::HashSet<&str>,
+    ) -> bool {
+        func.name.ends_with("_impl")
+            && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| {
+                cfg.has_default && !borrowed_configs.contains(cfg.type_name.as_str())
+            })
+    }
+
+    fn has_borrowed_defaultable_scope_shorthand(
+        func: &Function,
+        borrowed_configs: &std::collections::HashSet<&str>,
+        defaultable_borrowed: &std::collections::HashSet<&str>,
+    ) -> bool {
+        func.is_scope_begin
+            && func.name.ends_with("_impl")
+            && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| {
+                borrowed_configs.contains(cfg.type_name.as_str())
+                    && defaultable_borrowed.contains(cfg.type_name.as_str())
+            })
+    }
+
+    pub(crate) fn vtable_scope_guard_name(api: &Api, end_fn: &Function) -> String {
+        let base = Self::facade_method_name(&end_fn.name);
         let stem = base
-            .strip_prefix("begin_")
-            .or_else(|| base.strip_prefix("push_"))
-            .unwrap_or("");
+            .strip_prefix("end_")
+            .or_else(|| base.strip_prefix("pop_"))
+            .unwrap_or(if base == "end" || base == "pop" {
+                ""
+            } else {
+                base
+            });
         if stem.is_empty() {
             format!("{}Scope", api.name)
         } else {
             format!("{}{}Scope", api.name, stem.to_upper_camel_case())
         }
+    }
+
+    fn is_valid_scope_method_ident(name: &str) -> bool {
+        !name.is_empty()
+            && name != "_"
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    }
+
+    pub(crate) fn vtable_scope_closure_name(begin_fn: &Function) -> String {
+        let base = Self::facade_method_name(&begin_fn.name);
+        if let Some(stem) = base.strip_prefix("begin_") {
+            if stem.is_empty() {
+                "in_scope".to_owned()
+            } else if Self::is_valid_scope_method_ident(stem) {
+                stem.to_owned()
+            } else {
+                format!("with_{stem}")
+            }
+        } else if let Some(stem) = base.strip_prefix("push_") {
+            if stem.is_empty() {
+                "with_push_".to_owned()
+            } else {
+                format!("with_{stem}")
+            }
+        } else if base == "begin" {
+            "in_scope".to_owned()
+        } else {
+            format!("with_{base}")
+        }
+    }
+
+    pub(crate) fn vtable_reserved_method_names(
+        versioned: bool,
+    ) -> std::collections::HashSet<String> {
+        let mut names: std::collections::HashSet<String> = [
+            "from_raw",
+            "as_raw",
+            "clone",
+            "SERVICE_NAME",
+            "SERVICE_NAME_CSTR",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        if versioned {
+            names.insert("VERSION".to_owned());
+            names.insert("COMPAT_SERVICE_NAMES".to_owned());
+            names.insert("matches_service_name".to_owned());
+        }
+        names
+    }
+
+    pub(crate) fn resolve_vtable_scope_names(
+        api: &Api,
+        omit_scope_end: bool,
+        borrowed_configs: &std::collections::HashSet<&str>,
+        defaultable_borrowed: &std::collections::HashSet<&str>,
+    ) -> std::collections::HashMap<String, VtableScopeNames> {
+        let mut occupied = Self::vtable_reserved_method_names(omit_scope_end);
+        let add_pair =
+            |set: &mut std::collections::HashSet<String>, base: &str, shorthand: bool| {
+                set.insert(Self::rust_ident(base));
+                if shorthand {
+                    set.insert(Self::rust_ident(&format!("{base}_with")));
+                }
+            };
+        for func in &api.functions {
+            if !Self::facade_generates(func) || (func.is_scope_end && omit_scope_end) {
+                continue;
+            }
+            let shorthand = Self::has_vtable_default_shorthand(func, borrowed_configs);
+            add_pair(&mut occupied, Self::facade_method_name(&func.name), shorthand);
+        }
+        let mut borrowed_shorthands: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for func in &api.functions {
+            if !Self::facade_generates(func) || !func.is_scope_begin {
+                continue;
+            }
+            if Self::has_vtable_default_shorthand(func, borrowed_configs) {
+                continue;
+            }
+            if Self::has_borrowed_defaultable_scope_shorthand(
+                func,
+                borrowed_configs,
+                defaultable_borrowed,
+            ) {
+                let with_ident =
+                    Self::rust_ident(&format!("{}_with", Self::facade_method_name(&func.name)));
+                if occupied.insert(with_ident) {
+                    borrowed_shorthands.insert(func.name.as_str());
+                }
+            }
+        }
+        let mut resolved = std::collections::HashMap::new();
+        for func in &api.functions {
+            if !Self::facade_generates(func) || !func.is_scope_begin {
+                continue;
+            }
+            let borrowed_shorthand = borrowed_shorthands.contains(func.name.as_str());
+            let shorthand =
+                Self::has_vtable_default_shorthand(func, borrowed_configs) || borrowed_shorthand;
+            let preferred = Self::vtable_scope_closure_name(func);
+            let is_free = |cand: &str| {
+                !occupied.contains(&Self::rust_ident(cand))
+                    && (!shorthand || !occupied.contains(&Self::rust_ident(&format!("{cand}_with"))))
+            };
+            let chosen = if is_free(&preferred) {
+                preferred
+            } else {
+                let with_pref = format!("with_{preferred}");
+                if !preferred.starts_with("with_") && is_free(&with_pref) {
+                    with_pref
+                } else {
+                    let base = Self::facade_method_name(&func.name);
+                    let mut cand = format!("{base}_scope");
+                    let mut n = 2u32;
+                    while !is_free(&cand) {
+                        cand = format!("{base}_scope_{n}");
+                        n += 1;
+                    }
+                    cand
+                }
+            };
+            add_pair(&mut occupied, &chosen, shorthand);
+            resolved.insert(
+                func.name.clone(),
+                VtableScopeNames {
+                    borrowed_shorthand,
+                    closure_base: chosen,
+                },
+            );
+        }
+        resolved
+    }
+
+    fn is_conditional_scope_return(func: &Function) -> bool {
+        func.return_val.as_ref().is_some_and(|r| {
+            r.vtype == VariableType::Primitive
+                && r.type_name == "bool"
+                && !r.pointer
+                && !r.const_pointer
+                && r.array.is_none()
+        })
+    }
+
+    fn unique_closure_param(params: &[String]) -> String {
+        let is_taken = |name: &str| {
+            params
+                .iter()
+                .filter_map(|p| p.split(':').next())
+                .any(|n| Self::ident_key(n.trim()) == name)
+        };
+        if !is_taken("f") {
+            return "f".to_owned();
+        }
+        let mut candidate = "body".to_owned();
+        while is_taken(&candidate) {
+            candidate.push('_');
+        }
+        candidate
+    }
+
+    fn unique_closure_type_param(params: &[String], extra_ty: Option<&str>) -> String {
+        let contains_ident = |text: &str, name: &str| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|tok| tok == name)
+        };
+        let is_taken = |name: &str| {
+            params.iter().any(|p| contains_ident(p, name))
+                || extra_ty.is_some_and(|ty| contains_ident(ty, name))
+        };
+        if !is_taken("R") {
+            return "R".to_owned();
+        }
+        let mut candidate = "Ret".to_owned();
+        while is_taken(&candidate) {
+            candidate.push('_');
+        }
+        candidate
+    }
+
+    fn param_names(items: &[String]) -> Vec<&str> {
+        items
+            .iter()
+            .map(|p| p.split(':').next().unwrap().trim())
+            .collect()
+    }
+
+    fn write_vtable_scope_closure<W: Write>(
+        f: &mut W,
+        doc_comments: &[String],
+        method: &str,
+        type_param: &str,
+        params: &str,
+        ret_ty: &str,
+        body_lines: &[String],
+    ) -> io::Result<()> {
+        Self::write_comment(f, doc_comments, 4)?;
+        Self::write_facade_method_header(f, method, params, Some(type_param), Some(ret_ty))?;
+        for line in body_lines {
+            writeln!(f, "        {}", line)?;
+        }
+        writeln!(f, "    }}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_vtable_scope_begin<W: Write>(
+        f: &mut W,
+        raw: &str,
+        api_name: &str,
+        func: &Function,
+        borrowed_func: &Function,
+        guard_name: &str,
+        closure_base: &str,
+        has_default_shorthand: bool,
+        params: &[String],
+        full_params: Vec<String>,
+        full_params_str: &str,
+        prelude: &[String],
+        pre: &[String],
+        call: &str,
+    ) -> io::Result<()> {
+        enum ScopeKind {
+            Void,
+            Conditional,
+            Value,
+        }
+
+        let guard_expr = format!("{}(self.0)", guard_name);
+        let is_conditional = Self::is_conditional_scope_return(func);
+        let raw_ret = (!is_conditional)
+            .then(|| Self::facade_return(raw, borrowed_func))
+            .flatten();
+        let ret_type_for_clash = raw_ret.as_ref().map(|(ty, _)| ty.as_str());
+        let type_param = Self::unique_closure_type_param(params, ret_type_for_clash);
+        let (final_ret, final_tail, closure_ty, closure_ret, kind) = if is_conditional {
+            (
+                format!("Option<{}<'a>>", guard_name),
+                format!("if {call} {{ Some({guard_expr}) }} else {{ None }}"),
+                format!("impl FnOnce() -> {type_param}"),
+                format!("Option<{type_param}>"),
+                ScopeKind::Conditional,
+            )
+        } else {
+            match raw_ret {
+                None => (
+                    format!("{}<'a>", guard_name),
+                    format!("{call}; {guard_expr}"),
+                    format!("impl FnOnce() -> {type_param}"),
+                    type_param.clone(),
+                    ScopeKind::Void,
+                ),
+                Some((ty, wrap)) => {
+                    let tail = if wrap == "ret" {
+                        format!("let value = {{ {call} }}; (value, {guard_expr})")
+                    } else {
+                        format!(
+                            "let ret = {call}; let _guard = {guard_expr}; let value = {wrap}; (value, _guard)"
+                        )
+                    };
+                    (
+                        format!("({}, {}<'a>)", ty, guard_name),
+                        tail,
+                        format!("impl FnOnce({ty}) -> {type_param}"),
+                        type_param.clone(),
+                        ScopeKind::Value,
+                    )
+                }
+            }
+        };
+
+        let must_use_guard = !matches!(kind, ScopeKind::Void);
+        let write_must_use = |f: &mut W| -> io::Result<()> {
+            if must_use_guard {
+                writeln!(f, "    #[must_use = \"scope ends when this guard drops\"]")?;
+            }
+            Ok(())
+        };
+
+        let closure_param = Self::unique_closure_param(params);
+        let full_names = Self::param_names(params);
+        let base_name = Self::facade_method_name(&func.name);
+
+        let (guard_method, closure_method) = if has_default_shorthand {
+            let leading_params = &params[..params.len() - 1];
+            let leading_names = &full_names[..full_names.len() - 1];
+            let mut short_params = vec!["&self".to_owned()];
+            short_params.extend(leading_params.iter().cloned());
+
+            let guard_short = Self::rust_ident(base_name);
+            let guard_with = Self::rust_ident(&format!("{base_name}_with"));
+            let closure_short = Self::rust_ident(closure_base);
+            let closure_with = Self::rust_ident(&format!("{closure_base}_with"));
+
+            let mut forward_args: Vec<&str> = leading_names.to_vec();
+            forward_args.push("Default::default()");
+
+            Self::write_comment(f, &func.doc_comments, 4)?;
+            write_must_use(f)?;
+            Self::write_facade_method(
+                f,
+                None,
+                &[],
+                &guard_short,
+                &short_params.join(", "),
+                Some(&final_ret),
+                |f| {
+                    writeln!(
+                        f,
+                        "        self.{}({})",
+                        guard_with,
+                        forward_args.join(", ")
+                    )
+                },
+            )?;
+            writeln!(f)?;
+
+            short_params.push(format!("{closure_param}: {closure_ty}"));
+            forward_args.push(&closure_param);
+            Self::write_vtable_scope_closure(
+                f,
+                &func.doc_comments,
+                &closure_short,
+                &type_param,
+                &short_params.join(", "),
+                &closure_ret,
+                &[format!(
+                    "self.{}({})",
+                    closure_with,
+                    forward_args.join(", ")
+                )],
+            )?;
+            writeln!(f)?;
+            (guard_with, closure_with)
+        } else {
+            (
+                Self::rust_ident(base_name),
+                Self::rust_ident(closure_base),
+            )
+        };
+
+        Self::write_comment(f, &func.doc_comments, 4)?;
+        write_must_use(f)?;
+        Self::write_facade_method(
+            f,
+            None,
+            pre,
+            &guard_method,
+            full_params_str,
+            Some(&final_ret),
+            |f| Self::write_vtable_unsafe_body(f, api_name, prelude, &final_tail),
+        )?;
+
+        let call_guard = format!("self.{}({})", guard_method, full_names.join(", "));
+        let body_lines = match kind {
+            ScopeKind::Conditional => vec![
+                format!("let _guard = {call_guard}?;"),
+                format!("Some({closure_param}())"),
+            ],
+            ScopeKind::Value => vec![
+                format!("let (__value, _guard) = {call_guard};"),
+                format!("{closure_param}(__value)"),
+            ],
+            ScopeKind::Void => vec![
+                format!("let _guard = {call_guard};"),
+                format!("{closure_param}()"),
+            ],
+        };
+        let mut closure_params = full_params;
+        closure_params.push(format!("{closure_param}: {closure_ty}"));
+        writeln!(f)?;
+        Self::write_vtable_scope_closure(
+            f,
+            &func.doc_comments,
+            &closure_method,
+            &type_param,
+            &closure_params.join(", "),
+            &closure_ret,
+            &body_lines,
+        )
     }
 
     fn write_vtable_unsafe_body<W: Write>(
@@ -2830,18 +3252,33 @@ impl RustGen {
         api: &Api,
         spec: &VtableSpec,
         borrowed_configs: &std::collections::HashSet<&str>,
+        defaultable_borrowed: &std::collections::HashSet<&str>,
     ) -> io::Result<()> {
-        let mut scope_pairs: Vec<(&Function, &Function, String)> = Vec::new();
+        let scope_names = Self::resolve_vtable_scope_names(
+            api,
+            spec.version.is_some(),
+            borrowed_configs,
+            defaultable_borrowed,
+        );
+        let mut scope_guards: Vec<(&Function, String)> = Vec::new();
+        let mut end_idx_by_name: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut scope_guard_by_begin: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for func in &api.functions {
             if func.is_scope_begin {
                 if let Some(end_fn) = ApiParser::vtable_scope_end(api, func) {
-                    let guard_name = Self::vtable_scope_guard_name(api, func);
-                    scope_pairs.push((func, end_fn, guard_name));
+                    let idx = *end_idx_by_name.entry(end_fn.name.as_str()).or_insert_with(|| {
+                        let idx = scope_guards.len();
+                        scope_guards.push((end_fn, Self::vtable_scope_guard_name(api, end_fn)));
+                        idx
+                    });
+                    scope_guard_by_begin.insert(func.name.as_str(), idx);
                 }
             }
         }
 
-        for (_, end_fn, guard_name) in &scope_pairs {
+        for (end_fn, guard_name) in &scope_guards {
             let end_field = Self::rust_ident(&end_fn.name);
             writeln!(f, "#[must_use = \"scope ends when this guard is dropped\"]")?;
             writeln!(
@@ -2934,16 +3371,17 @@ impl RustGen {
             if !Self::facade_generates(func) {
                 continue;
             }
-            writeln!(f)?;
 
             let mut borrowed_func = func.clone();
             borrowed_func.is_borrowed = true;
 
             if func.is_scope_end {
-                if let Some((_, _, guard_name)) = scope_pairs
-                    .iter()
-                    .find(|(_, end_fn, _)| end_fn.name == func.name)
-                {
+                if let Some(&idx) = end_idx_by_name.get(func.name.as_str()) {
+                    if spec.version.is_some() {
+                        continue;
+                    }
+                    let guard_name = &scope_guards[idx].1;
+                    writeln!(f)?;
                     let method = Self::rust_ident(Self::facade_method_name(&func.name));
                     Self::write_comment(f, &func.doc_comments, 4)?;
                     writeln!(f, "    #[inline]")?;
@@ -2957,6 +3395,8 @@ impl RustGen {
                     continue;
                 }
             }
+
+            writeln!(f)?;
 
             let slot_field = Self::rust_ident(&func.name);
             let (mut params, mut ffi, prelude, pre) =
@@ -2990,42 +3430,33 @@ impl RustGen {
             full_ffi.extend(ffi.iter().cloned());
             let call = format!("(self.0.{})({})", slot_field, full_ffi.join(", "));
 
+            let has_default_shorthand = Self::has_vtable_default_shorthand(func, borrowed_configs);
+
             if func.is_scope_begin {
-                if let Some((_, _, guard_name)) = scope_pairs
-                    .iter()
-                    .find(|(begin_fn, _, _)| begin_fn.name == func.name)
-                {
-                    let method = Self::rust_ident(Self::facade_method_name(&func.name));
-                    let (ret_ty, tail) = Self::facade_call_expr(raw, &borrowed_func, call);
-                    let guard_expr = format!("{}(self.0)", guard_name);
-                    let (final_ret, final_tail) = match ret_ty {
-                        None => (
-                            format!("{}<'a>", guard_name),
-                            format!("{}; {}", tail, guard_expr),
-                        ),
-                        Some(ty) => (
-                            format!("({}, {}<'a>)", ty, guard_name),
-                            format!("let value = {{ {} }}; (value, {})", tail, guard_expr),
-                        ),
-                    };
-                    Self::write_comment(f, &func.doc_comments, 4)?;
-                    Self::write_facade_method(
+                if let Some(&idx) = scope_guard_by_begin.get(func.name.as_str()) {
+                    let guard_name = &scope_guards[idx].1;
+                    let names = scope_names
+                        .get(func.name.as_str())
+                        .expect("scope_begin slot has resolved names");
+                    Self::write_vtable_scope_begin(
                         f,
-                        None,
-                        &pre,
-                        &method,
+                        raw,
+                        &api.name,
+                        func,
+                        &borrowed_func,
+                        guard_name,
+                        &names.closure_base,
+                        has_default_shorthand || names.borrowed_shorthand,
+                        &params,
+                        full_params,
                         &full_params_str,
-                        Some(&final_ret),
-                        |f| Self::write_vtable_unsafe_body(f, &api.name, &prelude, &final_tail),
+                        &prelude,
+                        &pre,
+                        &call,
                     )?;
                     continue;
                 }
             }
-
-            let has_default_shorthand = func.name.ends_with("_impl")
-                && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| {
-                    cfg.has_default && !borrowed_configs.contains(cfg.type_name.as_str())
-                });
 
             let (ret_ty, tail) = Self::facade_call_expr(raw, &borrowed_func, call);
             if has_default_shorthand {
@@ -3035,12 +3466,8 @@ impl RustGen {
                 let leading_params = &params[..params.len() - 1];
                 let mut short_params = vec!["&self".to_owned()];
                 short_params.extend(leading_params.iter().cloned());
-                let leading_arg_names: Vec<String> = leading_params
-                    .iter()
-                    .map(|p| p.split(':').next().unwrap().trim().to_owned())
-                    .collect();
-                let mut forward_args = leading_arg_names;
-                forward_args.push("Default::default()".to_owned());
+                let mut forward_args = Self::param_names(leading_params);
+                forward_args.push("Default::default()");
 
                 Self::write_comment(f, &func.doc_comments, 4)?;
                 Self::write_facade_method(
@@ -3184,6 +3611,15 @@ impl RustGen {
         };
         let vtable_borrowed_names: std::collections::HashSet<&str> =
             vtable_borrowed.iter().map(|s| s.name.as_str()).collect();
+        let vtable_defaultable_borrowed = if has_vtable {
+            crate::vtable_host_gen::defaultable_borrowed_structs(
+                &vtable_borrowed,
+                &vtable_borrowed_names,
+                all_defs,
+            )
+        } else {
+            std::collections::HashSet::new()
+        };
         if has_vtable {
             crate::vtable_host_gen::assert_no_raw_str_structs(
                 api_def,
@@ -3207,7 +3643,14 @@ impl RustGen {
                 continue;
             }
             if let Some(spec) = &api.vtable {
-                Self::generate_vtable_facade(f, raw, api, spec, &vtable_borrowed_names)?;
+                Self::generate_vtable_facade(
+                    f,
+                    raw,
+                    api,
+                    spec,
+                    &vtable_borrowed_names,
+                    &vtable_defaultable_borrowed,
+                )?;
                 continue;
             }
             let transfer_pairs = Self::validate_transfer_api(api)
@@ -8481,8 +8924,10 @@ pub(crate) mod tests {
             "pub fn slider(&self, value: f32, config: crate::sys::PlainConfig) -> bool",
             "pub fn text(&self, text: impl AsRef<str>)",
             "pub fn begin_row(&self) -> UiV1RowScope<'a>",
+            "pub fn row<R>(&self, f: impl FnOnce() -> R) -> R",
             "pub fn end_row(&self, scope: UiV1RowScope<'_>)",
-            "pub fn begin_panel(&self) -> (bool, UiV1PanelScope<'a>)",
+            "pub fn begin_panel(&self) -> Option<UiV1PanelScope<'a>>",
+            "pub fn panel<R>(&self, f: impl FnOnce() -> R) -> Option<R>",
             "pub fn end_panel(&self, scope: UiV1PanelScope<'_>)",
             "// SAFETY: `UiV1::from_raw` guarantees",
             "crate::sys::RawStr::borrow(",
@@ -8562,8 +9007,7 @@ pub(crate) mod tests {
                      assert!(ui.slider(2.0, sys::PlainConfig {{ step: 1.0 }}));\n\
                      ui.text(\"hello\");\n\
                      ui.end_row(row);\n\
-                     let (open, _panel) = ui.begin_panel();\n\
-                     assert!(open);\n\
+                     let _panel = ui.begin_panel().expect(\"panel open\");\n\
                  }}\n\
                  assert_eq!(mock.clicks, 2);\n\
                  assert_eq!(mock.last_id, 42);\n\
@@ -8571,6 +9015,11 @@ pub(crate) mod tests {
                  assert_eq!(mock.rows_begun, 1);\n\
                  assert_eq!(mock.rows_ended, 1);\n\
                  assert_eq!(mock.panels_ended, 1);\n\
+                 assert_eq!(ui.row(|| 7), 7);\n\
+                 assert_eq!(mock.rows_begun, 2);\n\
+                 assert_eq!(mock.rows_ended, 2);\n\
+                 assert_eq!(ui.panel(|| 9), Some(9));\n\
+                 assert_eq!(mock.panels_ended, 2);\n\
              }}\n"
         );
 
@@ -8853,5 +9302,429 @@ pub(crate) mod tests {
             "{facade_rs}"
         );
         assert!(!facade_rs.contains("else { return; }"), "{facade_rs}");
+    }
+
+    #[test]
+    fn versioned_vtable_scopes_support_many_to_one_conditional_value_shorthand_and_panic_safety() {
+        let def = parse_one(
+            "#[attributes(Default, Copy)]\n\
+             struct BoxConfig { pad: u32 }\n\
+             #[attributes(Copy)]\n\
+             struct Viewport { width: u32 }\n\
+             #[vtable(\"demo.ui\", version = 1)]\n\
+             api DemoUi {\n\
+                 [scope_begin] begin_popover()\n\
+                 [scope_begin(end = end_popover)] begin_popover_at(x: f32)\n\
+                 [scope_end] end_popover()\n\
+                 [scope_begin] begin_panel(open: bool) -> bool\n\
+                 [scope_end] end_panel()\n\
+                 [scope_begin] begin_canvas(width: u32) -> Viewport\n\
+                 [scope_end] end_canvas()\n\
+                 [scope_begin] begin_box_impl(f: f32, config: BoxConfig)\n\
+                 [scope_end] end_box()\n\
+                 [scope_begin] begin_menu_impl(open: bool, config: BoxConfig) -> bool\n\
+                 [scope_end] end_menu()\n\
+                 [scope_begin] begin_list_impl(width: u32, config: BoxConfig) -> Viewport\n\
+                 [scope_end] end_list()\n\
+             }",
+            "demo_ui_scopes.def",
+        );
+        let raw_rs = emit_to_temp("demo_ui_scopes_raw", &def, false, "crate::sys");
+        let facade_rs = emit_to_temp("demo_ui_scopes_facade", &def, true, "crate::sys");
+
+        // Versioned vtables omit no-op end_*(guard) wrapper methods.
+        for forbidden in [
+            "fn end_popover(",
+            "fn end_panel(",
+            "fn end_canvas(",
+            "fn end_box(",
+            "fn end_menu(",
+            "fn end_list(",
+        ] {
+            assert!(
+                !facade_rs.contains(forbidden),
+                "versioned vtable should omit `{forbidden}`:\n{facade_rs}"
+            );
+        }
+        // Only one shared guard struct is emitted for many-to-one pairing.
+        assert_eq!(
+            facade_rs.matches("pub struct DemoUiPopoverScope<'a>").count(),
+            1,
+            "{facade_rs}"
+        );
+        // Shorthand + closure methods generated for defaultable *_impl scopes, including keyword stem & `f` param.
+        for want in [
+            "pub fn begin_popover(&self) -> DemoUiPopoverScope<'a>",
+            "pub fn popover<R>(&self, f: impl FnOnce() -> R) -> R",
+            "pub fn begin_popover_at(&self, x: f32) -> DemoUiPopoverScope<'a>",
+            "pub fn popover_at<R>(&self, x: f32, f: impl FnOnce() -> R) -> R",
+            "pub fn begin_panel(&self, open: bool) -> Option<DemoUiPanelScope<'a>>",
+            "pub fn panel<R>(&self, open: bool, f: impl FnOnce() -> R) -> Option<R>",
+            "pub fn begin_canvas(&self, width: u32) -> (crate::sys::Viewport, DemoUiCanvasScope<'a>)",
+            "pub fn canvas<R>(&self, width: u32, f: impl FnOnce(crate::sys::Viewport) -> R) -> R",
+            "pub fn begin_box(&self, f: f32) -> DemoUiBoxScope<'a>",
+            "pub fn begin_box_with(&self, f: f32, config: crate::sys::BoxConfig) -> DemoUiBoxScope<'a>",
+            "pub fn r#box<R>(&self, f: f32, body: impl FnOnce() -> R) -> R",
+            "pub fn box_with<R>(&self, f: f32, config: crate::sys::BoxConfig, body: impl FnOnce() -> R) -> R",
+            "pub fn begin_menu(&self, open: bool) -> Option<DemoUiMenuScope<'a>>",
+            "pub fn begin_menu_with(&self, open: bool, config: crate::sys::BoxConfig) -> Option<DemoUiMenuScope<'a>>",
+            "pub fn menu<R>(&self, open: bool, f: impl FnOnce() -> R) -> Option<R>",
+            "pub fn menu_with<R>(&self, open: bool, config: crate::sys::BoxConfig, f: impl FnOnce() -> R) -> Option<R>",
+            "pub fn begin_list(&self, width: u32) -> (crate::sys::Viewport, DemoUiListScope<'a>)",
+            "pub fn begin_list_with(&self, width: u32, config: crate::sys::BoxConfig) -> (crate::sys::Viewport, DemoUiListScope<'a>)",
+            "pub fn list<R>(&self, width: u32, f: impl FnOnce(crate::sys::Viewport) -> R) -> R",
+            "pub fn list_with<R>(&self, width: u32, config: crate::sys::BoxConfig, f: impl FnOnce(crate::sys::Viewport) -> R) -> R",
+        ] {
+            assert!(
+                facade_rs.contains(want),
+                "missing `{want}` in facade:\n{facade_rs}"
+            );
+        }
+
+        let Some(rustc) = find_rustc() else {
+            return;
+        };
+
+        let harness = format!(
+            "#![allow(dead_code)]\n\
+             use std::panic::{{catch_unwind, AssertUnwindSafe}};\n\
+             pub mod sys {{\n\
+                 {raw_rs}\n\
+             }}\n\
+             pub mod facade {{\n\
+                 {facade_rs}\n\
+             }}\n\
+             #[derive(Default)]\n\
+             struct Mock {{\n\
+                 popover_begins: u32,\n\
+                 popover_at_begins: u32,\n\
+                 popover_ends: u32,\n\
+                 panel_ends: u32,\n\
+                 canvas_ends: u32,\n\
+                 box_ends: u32,\n\
+                 menu_ends: u32,\n\
+                 list_ends: u32,\n\
+                 last_pad: u32,\n\
+             }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_begin_popover(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).popover_begins += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_begin_popover_at(ctx: *mut core::ffi::c_void, _x: f32) {{ (*(ctx as *mut Mock)).popover_at_begins += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_end_popover(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).popover_ends += 1; }}\n\
+             unsafe extern \"C\" fn m_begin_panel(_ctx: *mut core::ffi::c_void, open: bool) -> bool {{ open }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_end_panel(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).panel_ends += 1; }}\n\
+             unsafe extern \"C\" fn m_begin_canvas(_ctx: *mut core::ffi::c_void, width: u32) -> sys::Viewport {{ sys::Viewport {{ width }} }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_end_canvas(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).canvas_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_begin_box(ctx: *mut core::ffi::c_void, _f: f32, cfg: sys::BoxConfig) {{ (*(ctx as *mut Mock)).last_pad = cfg.pad; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_end_box(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).box_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_begin_menu(ctx: *mut core::ffi::c_void, open: bool, cfg: sys::BoxConfig) -> bool {{ (*(ctx as *mut Mock)).last_pad = cfg.pad; open }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_end_menu(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).menu_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_begin_list(ctx: *mut core::ffi::c_void, width: u32, cfg: sys::BoxConfig) -> sys::Viewport {{ (*(ctx as *mut Mock)).last_pad = cfg.pad; sys::Viewport {{ width: width + cfg.pad }} }}\n\
+             /// # Safety\n\
+             /// Callers must pass a non-null, aligned, live `*mut Mock` for `ctx` with exclusive serialized access.\n\
+             unsafe extern \"C\" fn m_end_list(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).list_ends += 1; }}\n\
+             fn main() {{\n\
+                 let mut mock = Mock::default();\n\
+                 let raw = sys::DemoUi {{\n\
+                     ctx: (&mut mock as *mut Mock).cast(),\n\
+                     begin_popover: m_begin_popover,\n\
+                     begin_popover_at: m_begin_popover_at,\n\
+                     end_popover: m_end_popover,\n\
+                     begin_panel: m_begin_panel,\n\
+                     end_panel: m_end_panel,\n\
+                     begin_canvas: m_begin_canvas,\n\
+                     end_canvas: m_end_canvas,\n\
+                     begin_box_impl: m_begin_box,\n\
+                     end_box: m_end_box,\n\
+                     begin_menu_impl: m_begin_menu,\n\
+                     end_menu: m_end_menu,\n\
+                     begin_list_impl: m_begin_list,\n\
+                     end_list: m_end_list,\n\
+                 }};\n\
+                 // SAFETY: `raw` points to a live stack vtable whose function pointers are non-null, `ctx` outlives `ui`, and calls are serialized on this thread.\n\
+                 let ui = unsafe {{ facade::DemoUi::from_raw(&raw) }};\n\
+                 assert_eq!(ui.popover(|| 1), 1);\n\
+                 assert_eq!(ui.popover_at(3.0, || 2), 2);\n\
+                 assert!(catch_unwind(AssertUnwindSafe(|| ui.popover_at(4.0, || panic!(\"boom\")))).is_err());\n\
+                 assert_eq!(mock.popover_begins, 1);\n\
+                 assert_eq!(mock.popover_at_begins, 2);\n\
+                 assert_eq!(mock.popover_ends, 3);\n\
+                 // Conditional scope: false skips closure & end; true runs both & closes on panic.\n\
+                 let mut ran = false;\n\
+                 assert_eq!(ui.panel(false, || {{ ran = true; 10 }}), None);\n\
+                 assert!(!ran);\n\
+                 assert_eq!(mock.panel_ends, 0);\n\
+                 assert_eq!(ui.panel(true, || 11), Some(11));\n\
+                 assert_eq!(mock.panel_ends, 1);\n\
+                 assert!(catch_unwind(AssertUnwindSafe(|| ui.panel(true, || panic!(\"boom\")))).is_err());\n\
+                 assert_eq!(mock.panel_ends, 2);\n\
+                 // Value-returning scope passes Viewport into closure & closes on panic.\n\
+                 assert_eq!(ui.canvas(64, |vp| vp.width * 2), 128);\n\
+                 assert_eq!(mock.canvas_ends, 1);\n\
+                 assert!(catch_unwind(AssertUnwindSafe(|| ui.canvas(32, |_vp| panic!(\"boom\")))).is_err());\n\
+                 assert_eq!(mock.canvas_ends, 2);\n\
+                 // *_impl defaultable shorthands work for void, conditional, and value-returning scopes.\n\
+                 ui.r#box(1.0, || {{}});\n\
+                 assert_eq!(mock.last_pad, 0);\n\
+                 ui.box_with(1.0, sys::BoxConfig {{ pad: 8 }}, || {{}});\n\
+                 assert_eq!(mock.last_pad, 8);\n\
+                 assert_eq!(mock.box_ends, 2);\n\
+                 assert_eq!(ui.menu(false, || 1), None);\n\
+                 assert_eq!(mock.menu_ends, 0);\n\
+                 assert_eq!(ui.menu_with(true, sys::BoxConfig {{ pad: 5 }}, || 2), Some(2));\n\
+                 assert_eq!(mock.last_pad, 5);\n\
+                 assert_eq!(mock.menu_ends, 1);\n\
+                 assert_eq!(ui.list(10, |vp| vp.width), 10);\n\
+                 assert_eq!(ui.list_with(10, sys::BoxConfig {{ pad: 6 }}, |vp| vp.width), 16);\n\
+                 assert_eq!(mock.list_ends, 2);\n\
+             }}\n"
+        );
+        let dir = std::env::temp_dir().join(format!("api_gen_rs_scopes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("scopes_test.rs");
+        let bin = dir.join("scopes_test");
+        std::fs::write(&src, &harness).unwrap();
+        let compile = std::process::Command::new(rustc)
+            .args(["--edition=2021", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("spawn rustc");
+        assert!(
+            compile.status.success(),
+            "scopes harness failed to compile:\n{}\n--- source ---\n{}",
+            String::from_utf8_lossy(&compile.stderr),
+            harness
+        );
+        let run = std::process::Command::new(&bin).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "scopes harness failed at runtime:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    fn unversioned_vtable_retains_end_wrapper_with_many_to_one_pairing() {
+        let def = parse_one(
+            "#[vtable(\"demo.legacy.v1\")]\n\
+             api LegacyUi {\n\
+                 [scope_begin] begin_popover()\n\
+                 [scope_begin(end = end_popover)] begin_popover_at(x: f32)\n\
+                 [scope_end] end_popover()\n\
+             }",
+            "legacy_ui_scopes.def",
+        );
+        let facade_rs = emit_to_temp("legacy_ui_scopes_facade", &def, true, "crate::sys");
+        assert!(
+            facade_rs.contains("pub fn end_popover(&self, scope: LegacyUiPopoverScope<'_>)"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("pub fn begin_popover(&self) -> LegacyUiPopoverScope<'a>"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("pub fn begin_popover_at(&self, x: f32) -> LegacyUiPopoverScope<'a>"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("pub fn popover<R>(&self, f: impl FnOnce() -> R) -> R"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("pub fn popover_at<R>(&self, x: f32, f: impl FnOnce() -> R) -> R"),
+            "{facade_rs}"
+        );
+    }
+
+    #[test]
+    fn vtable_scope_edge_cases_compile_and_run() {
+        let def = parse_one(
+            "struct PanelConfig { title: String }\n\
+             struct R { label: String }\n\
+             #[vtable(\"demo.edge\", version = 1)]\n\
+             api EdgeUi {\n\
+                 row()\n\
+                 [scope_begin] begin_row()\n\
+                 [scope_end] end_row()\n\
+                 [scope_begin] begin_3d()\n\
+                 [scope_end] end_3d()\n\
+                 [scope_begin] begin_panel(open: *bool) -> bool\n\
+                 [scope_end] end_panel()\n\
+                 [scope_begin] begin_item(arg: R) -> u32\n\
+                 [scope_end] end_item()\n\
+                 [scope_begin] begin_card_impl(config: PanelConfig)\n\
+                 [scope_end] end_card()\n\
+                 [scope_begin] begin_title(f: u32, body: u32) -> u32\n\
+                 [scope_end] end_title()\n\
+                 [scope_begin] push_style()\n\
+                 [scope_end] pop_style()\n\
+                 [scope_begin] begin()\n\
+                 [scope_end] end()\n\
+             }",
+            "edge_ui.def",
+        );
+        let raw_rs = emit_to_temp("edge_ui_raw", &def, false, "crate::sys");
+        let facade_rs = emit_to_temp("edge_ui_facade", &def, true, "crate::sys");
+
+        for want in [
+            "pub fn row(&self)",
+            "pub fn with_row<R>(&self, f: impl FnOnce() -> R) -> R",
+            "pub fn with_3d<R>(&self, f: impl FnOnce() -> R) -> R",
+            "pub fn begin_panel(&self, open: &mut bool) -> Option<EdgeUiPanelScope<'a>>",
+            "pub fn panel<R>(&self, open: &mut bool, f: impl FnOnce() -> R) -> Option<R>",
+            "pub fn item<Ret>(&self, arg: R<'_>, f: impl FnOnce(u32) -> Ret) -> Ret",
+            "pub fn begin_card(&self) -> EdgeUiCardScope<'a>",
+            "pub fn begin_card_with(&self, config: PanelConfig<'_>) -> EdgeUiCardScope<'a>",
+            "pub fn card<R>(&self, f: impl FnOnce() -> R) -> R",
+            "pub fn card_with<R>(&self, config: PanelConfig<'_>, f: impl FnOnce() -> R) -> R",
+            "pub fn title<R>(&self, f: u32, body: u32, body_: impl FnOnce(u32) -> R) -> R",
+            "pub fn with_style<R>(&self, f: impl FnOnce() -> R) -> R",
+            "pub fn in_scope<R>(&self, f: impl FnOnce() -> R) -> R",
+        ] {
+            assert!(
+                facade_rs.contains(want),
+                "missing `{want}` in edge facade:\n{facade_rs}"
+            );
+        }
+
+        let Some(rustc) = find_rustc() else {
+            return;
+        };
+
+        let harness = format!(
+            "#![allow(dead_code)]\n\
+             use std::panic::{{catch_unwind, AssertUnwindSafe}};\n\
+             pub mod sys {{\n\
+                 #[repr(C)] #[derive(Copy, Clone)]\n\
+                 pub struct RawStr {{ pub data: *const core::ffi::c_char, pub len: usize }}\n\
+                 impl RawStr {{\n\
+                     pub fn borrow(s: &str) -> Self {{ Self {{ data: s.as_ptr().cast(), len: s.len() }} }}\n\
+                 }}\n\
+                 {raw_rs}\n\
+             }}\n\
+             pub mod facade {{\n\
+                 {facade_rs}\n\
+             }}\n\
+             #[derive(Default)]\n\
+             struct Mock {{ row_ends: u32, d3_ends: u32, panel_ends: u32, item_ends: u32, card_ends: u32, last_title_len: usize, title_ends: u32, style_ends: u32, scope_ends: u32 }}\n\
+             unsafe extern \"C\" fn noop(_ctx: *mut core::ffi::c_void) {{}}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_row(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).row_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_3d(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).d3_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` and `*mut bool` with serialized access.\n\
+             unsafe extern \"C\" fn e_panel(_ctx: *mut core::ffi::c_void, open: *mut bool) -> bool {{ *open }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_panel_end(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).panel_ends += 1; }}\n\
+             unsafe extern \"C\" fn b_item(_ctx: *mut core::ffi::c_void, arg: sys::R) -> u32 {{ arg.label.len as u32 }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_item(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).item_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn b_card(ctx: *mut core::ffi::c_void, cfg: sys::PanelConfig) {{ (*(ctx as *mut Mock)).last_title_len = cfg.title.len; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_card(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).card_ends += 1; }}\n\
+             unsafe extern \"C\" fn b_title(_ctx: *mut core::ffi::c_void, f: u32, body: u32) -> u32 {{ f + body }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_title(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).title_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_style(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).style_ends += 1; }}\n\
+             /// # Safety\n\
+             /// Callers must pass a live, aligned `*mut Mock` with serialized access.\n\
+             unsafe extern \"C\" fn e_scope(ctx: *mut core::ffi::c_void) {{ (*(ctx as *mut Mock)).scope_ends += 1; }}\n\
+             fn main() {{\n\
+                 let mut mock = Mock::default();\n\
+                 let raw = sys::EdgeUi {{\n\
+                     ctx: (&mut mock as *mut Mock).cast(),\n\
+                     row: noop, begin_row: noop, end_row: e_row,\n\
+                     begin_3d: noop, end_3d: e_3d,\n\
+                     begin_panel: e_panel, end_panel: e_panel_end,\n\
+                     begin_item: b_item, end_item: e_item,\n\
+                     begin_card_impl: b_card, end_card: e_card,\n\
+                     begin_title: b_title, end_title: e_title,\n\
+                     push_style: noop, pop_style: e_style,\n\
+                     begin: noop, end: e_scope,\n\
+                 }};\n\
+                 // SAFETY: `raw` is live with non-null slots and serialized access on this thread.\n\
+                 let ui = unsafe {{ facade::EdgeUi::from_raw(&raw) }};\n\
+                 ui.row();\n\
+                 assert_eq!(ui.with_row(|| 1), 1);\n\
+                 assert_eq!(ui.with_3d(|| 2), 2);\n\
+                 let mut open = false;\n\
+                 assert_eq!(ui.panel(&mut open, || 3), None);\n\
+                 assert_eq!(mock.panel_ends, 0);\n\
+                 open = true;\n\
+                 assert_eq!(ui.panel(&mut open, || 4), Some(4));\n\
+                 assert_eq!(mock.panel_ends, 1);\n\
+                 assert!(catch_unwind(AssertUnwindSafe(|| ui.panel(&mut open, || panic!(\"p\")))).is_err());\n\
+                 assert_eq!(mock.panel_ends, 2);\n\
+                 assert_eq!(ui.item(facade::R {{ label: \"abc\" }}, |n| n + 1), 4);\n\
+                 ui.card(|| {{}});\n\
+                 assert_eq!(mock.last_title_len, 0);\n\
+                 ui.card_with(facade::PanelConfig {{ title: \"hello\" }}, || {{}});\n\
+                 assert_eq!(mock.last_title_len, 5);\n\
+                 assert_eq!(ui.title(1, 2, |n| n * 10), 30);\n\
+                 assert_eq!(ui.with_style(|| 5), 5);\n\
+                 assert_eq!(ui.in_scope(|| 6), 6);\n\
+                 assert_eq!(mock.row_ends, 1);\n\
+                 assert_eq!(mock.d3_ends, 1);\n\
+                 assert_eq!(mock.item_ends, 1);\n\
+                 assert_eq!(mock.card_ends, 2);\n\
+                 assert_eq!(mock.title_ends, 1);\n\
+                 assert_eq!(mock.style_ends, 1);\n\
+                 assert_eq!(mock.scope_ends, 1);\n\
+             }}\n"
+        );
+        let dir = std::env::temp_dir().join(format!("api_gen_rs_edge_scopes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("edge_scopes.rs");
+        let bin = dir.join("edge_scopes");
+        std::fs::write(&src, &harness).unwrap();
+        let compile = std::process::Command::new(rustc)
+            .args(["--edition=2021", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("spawn rustc");
+        assert!(
+            compile.status.success(),
+            "edge scopes harness failed to compile:\n{}\n--- source ---\n{}",
+            String::from_utf8_lossy(&compile.stderr),
+            harness
+        );
+        let run = std::process::Command::new(&bin).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "edge scopes harness failed at runtime:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 }

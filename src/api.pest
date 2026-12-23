@@ -246,8 +246,8 @@ static_typ   = { ("[static]") }
 const_typ    = { ("[const]") }
 rename_typ   = { ("[rename(") ~ name ~ (")]") }
 rust_doc_typ = { ("[rust_doc(") ~ path ~ (")]") }
-// `[scope_begin]` drives the Rust scope-guard façade.
-scope_begin_typ = { ("[scope_begin]") }
+// `[scope_begin]` / `[scope_begin(end = <slot>)]` drives the Rust scope-guard façade.
+scope_begin_typ = { ("[scope_begin") ~ ("(" ~ "end" ~ "=" ~ name ~ ")")? ~ ("]") }
 scope_end_typ   = { ("[scope_end]") }
 const_ptr_exp  = { ("*const ") }
 pointer_exp  = { ("*") }

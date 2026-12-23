@@ -390,6 +390,22 @@ fn borrowed_default_kind(
     }
 }
 
+pub(crate) fn defaultable_borrowed_structs<'a>(
+    borrowed: &[&'a Struct],
+    borrowed_names: &HashSet<&str>,
+    all_defs: &[ApiDef],
+) -> HashSet<&'a str> {
+    let types = TypeIndex::build(all_defs);
+    borrowed
+        .iter()
+        .filter(|s| {
+            borrowed_default_kind(&s.name, &types, borrowed_names, &mut HashSet::new())
+                != BorrowedDefault::None
+        })
+        .map(|s| s.name.as_str())
+        .collect()
+}
+
 fn write_borrowed_default_impl<W: Write>(
     f: &mut W,
     raw: &str,

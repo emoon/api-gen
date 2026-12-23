@@ -268,12 +268,18 @@ pub struct Function {
     /// unaffected.
     pub rust_doc: Option<String>,
     /// `[scope_begin]`: this api slot opens a thread-local scope. The Rust façade
-    /// emits it returning a `<Domain>Scope` guard whose Drop calls the paired
-    /// `[scope_end]` slot. C / sys output is unaffected.
+    /// emits it returning a `<Domain>Scope` guard (or `Option<Guard>` for `-> bool`,
+    /// or `(Value, Guard)` for value-returning vtable scopes) whose Drop calls the
+    /// paired `[scope_end]` slot, plus a panic-safe closure helper on `#[vtable]`
+    /// façades. C / sys output is unaffected.
     pub is_scope_begin: bool,
+    /// `[scope_begin(end = <slot>)]`: explicit paired `[scope_end]` slot name
+    /// for many-to-one scope pairing. `None` infers the pair by naming convention.
+    pub scope_end: Option<String>,
     /// `[scope_end]`: the paired close of a `[scope_begin]` slot. The Rust façade
-    /// calls its c_name from the guard's Drop, and still emits it as a normal
-    /// method for explicit manual closing. C / sys output is unaffected.
+    /// calls its c_name from the guard's Drop. Legacy unversioned `#[vtable]` and
+    /// direct-link façades still emit an explicit close wrapper; versioned
+    /// `#[vtable(..., version = N)]` façades omit it. C / sys output is unaffected.
     pub is_scope_end: bool,
     /// `[borrowed]`: the slot's String args lower to a borrowed FlString
     /// pointing straight at the caller's &str rather than the per-frame-arena copy.
@@ -364,6 +370,7 @@ impl Default for Function {
             rename: None,
             rust_doc: None,
             is_scope_begin: false,
+            scope_end: None,
             is_scope_end: false,
             is_borrowed: false,
             is_c_only: false,
@@ -1356,6 +1363,11 @@ impl ApiParser {
                     "{}: api `{}` slot `{}` uses [since(...)], which is only supported on #[vtable(..., version = N)] api blocks",
                     def_file, api.name, func.name
                 );
+                assert!(
+                    func.scope_end.is_none(),
+                    "{}: api `{}` slot `{}` uses [scope_begin(end = ...)], which is only supported on #[vtable(...)] api blocks",
+                    def_file, api.name, func.name
+                );
             }
         }
 
@@ -1526,7 +1538,14 @@ impl ApiParser {
                 }
                 Rule::drop_typ => function.is_drop = true,
                 Rule::const_typ => function.is_const = true,
-                Rule::scope_begin_typ => function.is_scope_begin = true,
+                Rule::scope_begin_typ => {
+                    assert!(
+                        !function.is_scope_begin,
+                        "api_gen: duplicate `[scope_begin]` on slot"
+                    );
+                    function.is_scope_begin = true;
+                    function.scope_end = Self::first_child_str(entry, Rule::name);
+                }
                 Rule::scope_end_typ => function.is_scope_end = true,
                 Rule::borrowed_typ => function.is_borrowed = true,
                 Rule::retained_typ => function.is_retained = true,
@@ -2699,6 +2718,9 @@ impl ApiParser {
         if ends.is_empty() {
             return None;
         }
+        if let Some(explicit_end) = begin_fn.scope_end.as_deref() {
+            return ends.into_iter().find(|f| f.name == explicit_end);
+        }
         let begin_base = begin_fn
             .name
             .strip_suffix("_impl")
@@ -2846,27 +2868,14 @@ impl ApiParser {
                 }
                 let inline_stem = format!("{}_call", naming.c_type(&api.name).to_snake_case());
                 let mut rust_fields: HashSet<String> = ["ctx".to_owned()].into_iter().collect();
-                let mut rust_methods: HashSet<String> = [
-                    "from_raw".to_owned(),
-                    "as_raw".to_owned(),
-                    "clone".to_owned(),
-                    "SERVICE_NAME".to_owned(),
-                    "SERVICE_NAME_CSTR".to_owned(),
-                ]
-                .into_iter()
-                .collect();
-                if spec.version.is_some() {
-                    rust_methods.insert("VERSION".to_owned());
-                    rust_methods.insert("COMPAT_SERVICE_NAMES".to_owned());
-                    rust_methods.insert("matches_service_name".to_owned());
-                }
-                let mut guard_names: HashSet<String> = HashSet::new();
+                let mut rust_methods =
+                    crate::rust_gen::RustGen::vtable_reserved_method_names(spec.version.is_some());
+                let mut guard_names: HashMap<String, &str> = HashMap::new();
                 let mut paired_ends: HashSet<&str> = HashSet::new();
 
-                let borrowed_names: HashSet<String> = crate::vtable_host_gen::borrowed_structs(def, api_defs)
-                    .into_iter()
-                    .map(|s| s.name.clone())
-                    .collect();
+                let borrowed = crate::vtable_host_gen::borrowed_structs(def, api_defs);
+                let borrowed_refs: HashSet<&str> =
+                    borrowed.iter().map(|s| s.name.as_str()).collect();
                 let mut prev_since = 1u32;
                 for func in &api.functions {
                     if let Some(version) = spec.version {
@@ -2929,7 +2938,7 @@ impl ApiParser {
                         func.name
                     );
                     assert!(
-                        !crate::rust_gen::RustGen::is_option_shape(func),
+                        func.is_scope_begin || !crate::rust_gen::RustGen::is_option_shape(func),
                         "{}: vtable api `{}` slot `{}` does not support bool+out-param Option lowering",
                         def.filename, api.name, func.name
                     );
@@ -2969,11 +2978,7 @@ impl ApiParser {
                                 def.filename, api.name, func.name
                             )
                         });
-                        assert!(
-                            paired_ends.insert(end_fn.name.as_str()),
-                            "{}: vtable api `{}` [scope_end] slot `{}` is paired with multiple [scope_begin] slots",
-                            def.filename, api.name, end_fn.name
-                        );
+                        let is_new_end = paired_ends.insert(end_fn.name.as_str());
                         if spec.version.is_some() {
                             let begin_since = func.since.unwrap_or(1);
                             let end_since = end_fn.since.unwrap_or(1);
@@ -2983,15 +2988,22 @@ impl ApiParser {
                                 def.filename, api.name, func.name, begin_since, end_fn.name, end_since, begin_since
                             );
                         }
-                        let guard_name =
-                            crate::rust_gen::RustGen::vtable_scope_guard_name(api, func);
-                        assert!(
-                            guard_names.insert(guard_name.clone()),
-                            "{}: vtable api `{}` generates duplicate scope guard `{}`",
-                            def.filename,
-                            api.name,
-                            guard_name
-                        );
+                        if is_new_end {
+                            let guard_name =
+                                crate::rust_gen::RustGen::vtable_scope_guard_name(api, end_fn);
+                            if let Some(prev_end) =
+                                guard_names.insert(guard_name.clone(), end_fn.name.as_str())
+                            {
+                                panic!(
+                                    "{}: vtable api `{}` generates duplicate scope guard `{}` (for `{}` and `{}`)",
+                                    def.filename,
+                                    api.name,
+                                    guard_name,
+                                    prev_end,
+                                    end_fn.name
+                                );
+                            }
+                        }
                     }
 
                     if func.is_scope_end {
@@ -3038,40 +3050,29 @@ impl ApiParser {
                     );
 
                     if func.func_type != FunctionType::Manual && !func.is_c_only {
-                        let has_shorthand = func.name.ends_with("_impl")
-                            && crate::c_gen::convenience_config_arg(func).is_some_and(|cfg| {
-                                cfg.has_default && !borrowed_names.contains(&cfg.type_name)
-                            });
-                        if has_shorthand {
-                            let base = func.name.strip_suffix("_impl").unwrap();
-                            let short = crate::rust_gen::RustGen::rust_ident(base);
-                            let with_name =
-                                crate::rust_gen::RustGen::rust_ident(&format!("{}_with", base));
-                            assert!(
-                                rust_methods.insert(short.clone()),
-                                "{}: vtable api `{}` generates duplicate Rust method `{}`",
-                                def.filename,
-                                api.name,
-                                short
-                            );
-                            assert!(
-                                rust_methods.insert(with_name.clone()),
-                                "{}: vtable api `{}` generates duplicate Rust method `{}`",
-                                def.filename,
-                                api.name,
-                                with_name
-                            );
-                        } else {
-                            let method = crate::rust_gen::RustGen::rust_ident(
-                                func.name.strip_suffix("_impl").unwrap_or(&func.name),
-                            );
-                            assert!(
-                                rust_methods.insert(method.clone()),
-                                "{}: vtable api `{}` generates duplicate Rust method `{}`",
-                                def.filename,
-                                api.name,
-                                method
-                            );
+                        let omit_scope_end = func.is_scope_end && spec.version.is_some();
+                        if !omit_scope_end {
+                            let has_shorthand =
+                                crate::rust_gen::RustGen::has_vtable_default_shorthand(
+                                    func,
+                                    &borrowed_refs,
+                                );
+                            let mut register_method = |name: String| {
+                                assert!(
+                                    rust_methods.insert(name.clone()),
+                                    "{}: vtable api `{}` generates duplicate Rust method `{}`",
+                                    def.filename,
+                                    api.name,
+                                    name
+                                );
+                            };
+                            let base = crate::rust_gen::RustGen::facade_method_name(&func.name);
+                            register_method(crate::rust_gen::RustGen::rust_ident(base));
+                            if has_shorthand {
+                                register_method(crate::rust_gen::RustGen::rust_ident(&format!(
+                                    "{base}_with"
+                                )));
+                            }
                         }
                     }
                 }
@@ -5601,5 +5602,149 @@ mod tests {
              api UiCore { VERSION() }",
             "ui_core.def",
         );
+    }
+
+    #[test]
+    fn scope_begin_explicit_end_allows_many_to_one_pairing() {
+        let def = resolved(
+            "#[vtable(\"demo.ui\", version = 1)]\n\
+             api Ui {\n\
+                 [scope_begin] begin_popover()\n\
+                 [scope_begin(end = end_popover)] begin_popover_at(x: f32, y: f32)\n\
+                 [scope_begin(end = end_popover)] popover_menu(id: u32) -> bool\n\
+                 [scope_end] end_popover()\n\
+             }",
+            "ui.def",
+        );
+        let api = &def.apis[0];
+        assert_eq!(api.functions[0].scope_end, None);
+        assert_eq!(api.functions[1].scope_end.as_deref(), Some("end_popover"));
+        assert_eq!(api.functions[2].scope_end.as_deref(), Some("end_popover"));
+        assert_eq!(
+            ApiParser::vtable_scope_end(api, &api.functions[1]).map(|f| f.name.as_str()),
+            Some("end_popover")
+        );
+        assert_eq!(
+            ApiParser::vtable_scope_end(api, &api.functions[2]).map(|f| f.name.as_str()),
+            Some("end_popover")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "has no matching 0-arg void [scope_end] slot")]
+    fn scope_begin_explicit_end_rejects_unknown_end_slot() {
+        resolved(
+            "#[vtable(\"demo.ui\", version = 1)]\n\
+             api Ui {\n\
+                 [scope_begin(end = end_missing)] begin_popover()\n\
+                 [scope_end] end_popover()\n\
+             }",
+            "ui.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate `[scope_begin]`")]
+    fn scope_begin_rejects_duplicate_attribute() {
+        resolved(
+            "#[vtable(\"demo.ui\", version = 1)]\n\
+             api Ui {\n\
+                 [scope_begin] [scope_begin(end = end_popover)] begin_popover()\n\
+                 [scope_end] end_popover()\n\
+             }",
+            "ui.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "requires paired [scope_end]")]
+    fn versioned_vtable_checks_since_order_for_many_to_one_scope_end() {
+        resolved(
+            "#[vtable(\"demo.ui\", version = 2)]\n\
+             api Ui {\n\
+                 [scope_begin(end = end_popover)] begin_popover()\n\
+                 [since(2)] [scope_begin(end = end_popover)] begin_popover_at(x: f32)\n\
+                 [since(2)] [scope_end] end_popover()\n\
+             }",
+            "ui.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only supported on #[vtable(...)] api blocks")]
+    fn non_vtable_api_rejects_scope_begin_explicit_end() {
+        resolved(
+            "api Legacy {\n\
+                 [scope_begin(end = end_popover)] begin_popover()\n\
+                 [scope_end] end_popover()\n\
+             }",
+            "legacy.def",
+        );
+    }
+
+    #[test]
+    fn vtable_preserves_existing_method_when_scope_closure_name_collides() {
+        let def = resolved(
+            "#[vtable(\"demo.ui\", version = 1)]\n\
+             api Ui {\n\
+                 row()\n\
+                 [scope_begin] begin_row()\n\
+                 [scope_end] end_row()\n\
+             }",
+            "ui.def",
+        );
+        let api = &def.apis[0];
+        let empty = HashSet::new();
+        let names = crate::rust_gen::RustGen::resolve_vtable_scope_names(
+            api, true, &empty, &empty,
+        );
+        assert_eq!(
+            names.get("begin_row").map(|n| n.closure_base.as_str()),
+            Some("with_row")
+        );
+    }
+
+    #[test]
+    fn vtable_preserves_explicit_begin_card_with_for_borrowed_config_scope() {
+        let def = resolved(
+            "struct PanelConfig { title: String }\n\
+             #[vtable(\"demo.ui\", version = 1)]\n\
+             api Ui {\n\
+                 begin_card_with()\n\
+                 [scope_begin] begin_card_impl(config: PanelConfig)\n\
+                 [scope_end] end_card()\n\
+             }",
+            "ui_card.def",
+        );
+        let api = &def.apis[0];
+        let borrowed = crate::vtable_host_gen::borrowed_structs(&def, std::slice::from_ref(&def));
+        let borrowed_refs: HashSet<&str> = borrowed.iter().map(|s| s.name.as_str()).collect();
+        let defaultable_borrowed = crate::vtable_host_gen::defaultable_borrowed_structs(
+            &borrowed,
+            &borrowed_refs,
+            std::slice::from_ref(&def),
+        );
+        let names = crate::rust_gen::RustGen::resolve_vtable_scope_names(
+            api,
+            true,
+            &borrowed_refs,
+            &defaultable_borrowed,
+        );
+        let card = names.get("begin_card_impl").expect("card scope names");
+        assert!(!card.borrowed_shorthand);
+        assert_eq!(card.closure_base, "card");
+    }
+
+    #[test]
+    fn vtable_allows_conditional_scope_begin_with_mut_bool_param() {
+        let def = resolved(
+            "#[vtable(\"demo.ui\", version = 1)]\n\
+             api Ui {\n\
+                 [scope_begin] begin_panel(open: *bool) -> bool\n\
+                 [scope_end] end_panel()\n\
+             }",
+            "ui.def",
+        );
+        assert!(def.apis[0].functions[0].is_scope_begin);
     }
 }
