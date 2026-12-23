@@ -6,7 +6,7 @@
 // noise rather than amputate the model.
 #![allow(dead_code)]
 
-use heck::ToSnakeCase;
+use heck::{ToShoutySnakeCase, ToSnakeCase};
 use pest::iterators::Pair;
 use pest::Parser;
 use std::borrow::Cow;
@@ -311,6 +311,10 @@ pub struct Function {
     /// `[frame]`: this slot's façade forwarder opens with the frame guard even when its
     /// block is not `#[frame_context]`.
     pub is_frame: bool,
+    /// `[since(k)]`: LightWave-style additive vtable version that introduced this slot
+    /// (`1 <= k <= version`). Validated monotonically non-decreasing across a versioned
+    /// `#[vtable(..., version = N)]` block.
+    pub since: Option<u32>,
     /// `from SourceApi::slot ...` projection resolved in [`ApiParser::second_pass`].
     pub projection: Option<ApiProjection>,
     /// Argument names promoted via `[out]` into the projected result struct, in order.
@@ -369,16 +373,32 @@ impl Default for Function {
             is_status: false,
             is_thread_safe: false,
             is_frame: false,
+            since: None,
             projection: None,
             projected_out_args: Vec::new(),
         }
     }
 }
 
+/// Upper bound on LightWave-style `#[vtable(..., version = N)]` numbers so
+/// generated `COMPAT_SERVICE_NAMES` lists stay bounded.
+const MAX_VTABLE_VERSION: u32 = 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtableSpec {
     pub service_name: String,
     pub macro_prefix: Option<String>,
+    pub version: Option<u32>,
+}
+
+impl VtableSpec {
+    /// Returns `<id>.v<N>` when `version` is set, else the verbatim `service_name`.
+    pub fn full_service_name(&self) -> String {
+        match self.version {
+            Some(v) => format!("{}.v{}", self.service_name, v),
+            None => self.service_name.clone(),
+        }
+    }
 }
 
 /// An `api <Domain> { ... }` block: a domain of free functions (no self) bound
@@ -406,8 +426,8 @@ pub struct Api {
     /// context, so each opens with the configured frame guard
     /// (`Config::facade_frame_guard`). false => the forwarders are unchecked.
     pub is_frame_context: bool,
-    /// `#[vtable("<service.id>"[, prefix = "<macro_prefix>"])]`: emit a service
-    /// function-pointer struct (`void* ctx` + fn ptrs), C call macros, and a safe
+    /// `#[vtable("<service.id>"[, prefix = "<macro_prefix>"][, version = N])]`: emit a
+    /// service function-pointer struct (`void* ctx` + fn ptrs), C call macros, and a safe
     /// Rust wrapper instead of exported direct-link symbols.
     pub vtable: Option<VtableSpec>,
 }
@@ -746,6 +766,14 @@ impl ApiParser {
     }
 
     pub fn parse_file<P: AsRef<Path>>(path: P, api_def: &mut ApiDef) {
+        Self::parse_file_with_policy(path, api_def, false);
+    }
+
+    pub fn parse_file_with_policy<P: AsRef<Path>>(
+        path: P,
+        api_def: &mut ApiDef,
+        enforce_comment_policy: bool,
+    ) {
         let mut buffer = String::new();
         let pathname = path.as_ref().to_str().unwrap();
 
@@ -754,11 +782,22 @@ impl ApiParser {
         f.read_to_string(&mut buffer)
             .unwrap_or_else(|e| panic!("ApiParser: Unable to read from {}: {}", pathname, e));
 
-        Self::parse_string(&buffer, pathname, api_def);
+        Self::parse_string_with_policy(&buffer, pathname, api_def, enforce_comment_policy);
     }
 
     pub fn parse_string(buffer: &str, filename: &str, api_def: &mut ApiDef) {
-        Self::validate_comment_policy(buffer, filename);
+        Self::parse_string_with_policy(buffer, filename, api_def, false);
+    }
+
+    pub fn parse_string_with_policy(
+        buffer: &str,
+        filename: &str,
+        api_def: &mut ApiDef,
+        enforce_comment_policy: bool,
+    ) {
+        if enforce_comment_policy {
+            Self::validate_comment_policy(buffer, filename);
+        }
 
         let chunks = ApiParser::parse(Rule::chunk, buffer)
             .unwrap_or_else(|e| panic!("ApiParser: {} {}", filename, e));
@@ -1231,6 +1270,7 @@ impl ApiParser {
                     );
                     let mut service_name = String::new();
                     let mut macro_prefix = None;
+                    let mut version = None;
                     for inner in entry.into_inner() {
                         match inner.as_rule() {
                             Rule::vtable_quoted_id => {
@@ -1238,9 +1278,43 @@ impl ApiParser {
                                     service_name = id.as_str().to_owned();
                                 }
                             }
-                            Rule::vtable_quoted_prefix => {
-                                if let Some(p) = inner.into_inner().next() {
-                                    macro_prefix = Some(p.as_str().to_owned());
+                            Rule::vtable_opt => {
+                                let opt = inner.into_inner().next().expect("vtable option");
+                                match opt.as_rule() {
+                                    Rule::vtable_prefix_opt => {
+                                        assert!(
+                                            macro_prefix.is_none(),
+                                            "{}: duplicate `prefix` option in #[vtable(...)]",
+                                            def_file
+                                        );
+                                        let quoted = opt
+                                            .into_inner()
+                                            .next()
+                                            .expect("vtable quoted prefix");
+                                        if let Some(p) = quoted.into_inner().next() {
+                                            macro_prefix = Some(p.as_str().to_owned());
+                                        }
+                                    }
+                                    Rule::vtable_version_opt => {
+                                        assert!(
+                                            version.is_none(),
+                                            "{}: duplicate `version` option in #[vtable(...)]",
+                                            def_file
+                                        );
+                                        let v = Self::parse_positive_u32(
+                                            opt,
+                                            &format!("{def_file}: #[vtable(...)] `version`"),
+                                        );
+                                        assert!(
+                                            v <= MAX_VTABLE_VERSION,
+                                            "{}: #[vtable(...)] `version` must be <= {} (got {})",
+                                            def_file,
+                                            MAX_VTABLE_VERSION,
+                                            v
+                                        );
+                                        version = Some(v);
+                                    }
+                                    _ => (),
                                 }
                             }
                             _ => (),
@@ -1249,6 +1323,7 @@ impl ApiParser {
                     api.vtable = Some(VtableSpec {
                         service_name,
                         macro_prefix,
+                        version,
                     });
                 }
                 Rule::apifnlist => api.functions = Self::fill_api_fn_list(entry),
@@ -1274,6 +1349,11 @@ impl ApiParser {
                 assert!(
                     func.projection.is_none(),
                     "{}: api `{}` slot `{}` uses `from` projection, which is only supported on #[vtable(...)] api blocks",
+                    def_file, api.name, func.name
+                );
+                assert!(
+                    func.since.is_none(),
+                    "{}: api `{}` slot `{}` uses [since(...)], which is only supported on #[vtable(..., version = N)] api blocks",
                     def_file, api.name, func.name
                 );
             }
@@ -1323,12 +1403,29 @@ impl ApiParser {
         StructProjection { source, items }
     }
 
+    fn parse_positive_u32(rule: Pair<Rule>, context: &str) -> u32 {
+        let raw = rule
+            .into_inner()
+            .next()
+            .expect("positive integer token")
+            .as_str();
+        let v: u32 = raw
+            .parse()
+            .unwrap_or_else(|_| panic!("{context}: invalid integer `{raw}`"));
+        assert!(v >= 1, "{context} must be >= 1 (got {v})");
+        v
+    }
+
     fn get_api_proj_function(rule: Pair<Rule>, doc_comments: &[String]) -> Function {
         let mut names = Vec::new();
         let mut args = Vec::new();
         let mut result_struct = None;
+        let mut since = None;
         for entry in rule.into_inner() {
             match entry.as_rule() {
+                Rule::since_typ => {
+                    since = Some(Self::parse_positive_u32(entry, "api_gen: `[since(...)]`"));
+                }
                 Rule::name => names.push(entry.as_str().to_owned()),
                 Rule::proj_as => {
                     names.push(Self::first_child_str(entry, Rule::name).expect("as alias"));
@@ -1372,6 +1469,7 @@ impl ApiParser {
             doc_comments: doc_comments.to_owned(),
             name: alias,
             func_type: FunctionType::Static,
+            since,
             projection: Some(ApiProjection {
                 source_api,
                 source_fn,
@@ -1419,6 +1517,13 @@ impl ApiParser {
         for entry in rule.into_inner() {
             match entry.as_rule() {
                 Rule::manual_typ => function.func_type = FunctionType::Manual,
+                Rule::since_typ => {
+                    assert!(
+                        function.since.is_none(),
+                        "api_gen: duplicate `[since(...)]` on vtable slot"
+                    );
+                    function.since = Some(Self::parse_positive_u32(entry, "api_gen: `[since(...)]`"));
+                }
                 Rule::drop_typ => function.is_drop = true,
                 Rule::const_typ => function.is_const = true,
                 Rule::scope_begin_typ => function.is_scope_begin = true,
@@ -2651,11 +2756,53 @@ impl ApiParser {
             }
         }
 
+        let mut service_names: HashMap<String, (String, bool)> = HashMap::new();
         for def in api_defs {
             for api in &def.apis {
                 let Some(spec) = &api.vtable else {
                     continue;
                 };
+                if let Some(version) = spec.version {
+                    assert!(
+                        version <= MAX_VTABLE_VERSION,
+                        "{}: vtable api `{}` `version` must be <= {} (got {})",
+                        def.filename,
+                        api.name,
+                        MAX_VTABLE_VERSION,
+                        version
+                    );
+                    let has_version_suffix = spec
+                        .service_name
+                        .rsplit_once(".v")
+                        .is_some_and(|(_, suffix)| {
+                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                        });
+                    assert!(
+                        !has_version_suffix,
+                        "{}: versioned vtable api `{}` service id `{}` must not already end in `.v<digits>`",
+                        def.filename, api.name, spec.service_name
+                    );
+                    for v in 1..=version {
+                        let compat = format!("{}.v{}", spec.service_name, v);
+                        if let Some((prev_api, _)) =
+                            service_names.insert(compat.clone(), (api.name.clone(), true))
+                        {
+                            panic!(
+                                "{}: vtable api `{}` service name `{}` collides with `{}`",
+                                def.filename, api.name, compat, prev_api
+                            );
+                        }
+                    }
+                } else if let Some((prev_api, prev_versioned)) =
+                    service_names.insert(spec.service_name.clone(), (api.name.clone(), false))
+                {
+                    if prev_versioned {
+                        panic!(
+                            "{}: vtable api `{}` service name `{}` collides with versioned `{}`",
+                            def.filename, api.name, spec.service_name, prev_api
+                        );
+                    }
+                }
                 if let Some(prev) =
                     type_names.insert(api.name.clone(), format!("vtable api `{}`", api.name))
                 {
@@ -2679,6 +2826,24 @@ impl ApiParser {
                     .macro_prefix
                     .as_deref()
                     .unwrap_or(naming.func_prefix.as_ref());
+                let struct_stem = naming.c_type(&api.name).to_shouty_snake_case();
+                let meta_macros: Vec<String> = if spec.version.is_some() {
+                    vec![
+                        format!("{struct_stem}_VERSION"),
+                        format!("{struct_stem}_SERVICE"),
+                    ]
+                } else {
+                    vec![format!("{struct_stem}_SERVICE_NAME")]
+                };
+                for meta in meta_macros {
+                    if let Some(prev) = c_names.insert(meta.clone(), format!("{} metadata", api.name))
+                    {
+                        panic!(
+                            "{}: vtable C metadata macro `{}` for `{}` collides with `{}`",
+                            def.filename, meta, api.name, prev
+                        );
+                    }
+                }
                 let inline_stem = format!("{}_call", naming.c_type(&api.name).to_snake_case());
                 let mut rust_fields: HashSet<String> = ["ctx".to_owned()].into_iter().collect();
                 let mut rust_methods: HashSet<String> = [
@@ -2690,6 +2855,11 @@ impl ApiParser {
                 ]
                 .into_iter()
                 .collect();
+                if spec.version.is_some() {
+                    rust_methods.insert("VERSION".to_owned());
+                    rust_methods.insert("COMPAT_SERVICE_NAMES".to_owned());
+                    rust_methods.insert("matches_service_name".to_owned());
+                }
                 let mut guard_names: HashSet<String> = HashSet::new();
                 let mut paired_ends: HashSet<&str> = HashSet::new();
 
@@ -2697,7 +2867,28 @@ impl ApiParser {
                     .into_iter()
                     .map(|s| s.name.clone())
                     .collect();
+                let mut prev_since = 1u32;
                 for func in &api.functions {
+                    if let Some(version) = spec.version {
+                        let slot_since = func.since.unwrap_or(1);
+                        assert!(
+                            slot_since >= 1 && slot_since <= version,
+                            "{}: vtable api `{}` slot `{}` has out-of-range [since({})] for version = {}",
+                            def.filename, api.name, func.name, slot_since, version
+                        );
+                        assert!(
+                            slot_since >= prev_since,
+                            "{}: vtable api `{}` slot `{}` has out-of-order [since({})] after [since({})]; slots must be append-only",
+                            def.filename, api.name, func.name, slot_since, prev_since
+                        );
+                        prev_since = slot_since;
+                    } else {
+                        assert!(
+                            func.since.is_none(),
+                            "{}: vtable api `{}` slot `{}` uses [since({})], which requires `version = N` on #[vtable(...)]",
+                            def.filename, api.name, func.name, func.since.unwrap()
+                        );
+                    }
                     assert!(
                         func.name != "ctx",
                         "{}: vtable api `{}` slot cannot be named `ctx` (reserved for vtable context pointer)",
@@ -2783,6 +2974,15 @@ impl ApiParser {
                             "{}: vtable api `{}` [scope_end] slot `{}` is paired with multiple [scope_begin] slots",
                             def.filename, api.name, end_fn.name
                         );
+                        if spec.version.is_some() {
+                            let begin_since = func.since.unwrap_or(1);
+                            let end_since = end_fn.since.unwrap_or(1);
+                            assert!(
+                                end_since <= begin_since,
+                                "{}: vtable api `{}` [scope_begin] slot `{}` ([since({})]) requires paired [scope_end] slot `{}` ([since({})]) at or before version {}",
+                                def.filename, api.name, func.name, begin_since, end_fn.name, end_since, begin_since
+                            );
+                        }
                         let guard_name =
                             crate::rust_gen::RustGen::vtable_scope_guard_name(api, func);
                         assert!(
@@ -4547,11 +4747,12 @@ mod tests {
     #[should_panic(expected = "comment policy violation(s) in demozoo.def")]
     fn a_banned_token_in_a_plain_comment_fails_generation() {
         let mut api_def = ApiDef::default();
-        ApiParser::parse_string(
+        ApiParser::parse_string_with_policy(
             "// Pointer-only dep (ADR-0035).\n\
              extern opaque FlArena",
             "demozoo.def",
             &mut api_def,
+            true,
         );
     }
 
@@ -4621,6 +4822,7 @@ mod tests {
             Some(VtableSpec {
                 service_name: "flowi.ui.v1".to_owned(),
                 macro_prefix: None,
+                version: None,
             })
         );
         assert_eq!(
@@ -4628,6 +4830,7 @@ mod tests {
             Some(VtableSpec {
                 service_name: "flowi.canvas.v1".to_owned(),
                 macro_prefix: Some("fl_canvas".to_owned()),
+                version: None,
             })
         );
     }
@@ -5210,6 +5413,193 @@ mod tests {
              #[vtable(\"test.v1\")]\n\
              api Svc { from Base::f([out] ctx) -> Res }",
             "bad.def",
+        );
+    }
+
+    #[test]
+    fn hex_color_comments_pass_by_default_and_trip_opt_in_policy() {
+        let src = "// Accent green #00FF00 and #123456\nstruct Color { rgba: u32 }";
+        let mut def = ApiDef::default();
+        ApiParser::parse_string(src, "color.def", &mut def);
+        assert_eq!(def.structs[0].name, "Color");
+
+        let mut strict = ApiDef::default();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ApiParser::parse_string_with_policy(src, "color.def", &mut strict, true);
+        }));
+        assert!(err.is_err(), "opt-in policy should still flag `#NNN`");
+    }
+
+    #[test]
+    fn versioned_vtable_parses_version_prefix_and_monotonic_since() {
+        let def = resolved(
+            "api Base { ping(x: i32) }\n\
+             #[vtable(\"prodbg.ui.core\", version = 2, prefix = \"pd\")]\n\
+             api UiCore {\n\
+                 text(label: String)\n\
+                 [since(1)] heading(label: String)\n\
+                 [since(2)] button(label: String) -> bool\n\
+                 [since(2)] from Base::ping\n\
+             }\n\
+             #[vtable(\"prodbg.ui.alt\", prefix = \"pda\", version = 1)]\n\
+             api UiAlt { noop() }",
+            "ui_core.def",
+        );
+        assert_eq!(
+            def.apis[1].vtable,
+            Some(VtableSpec {
+                service_name: "prodbg.ui.core".to_owned(),
+                macro_prefix: Some("pd".to_owned()),
+                version: Some(2),
+            })
+        );
+        assert_eq!(def.apis[1].vtable.as_ref().unwrap().full_service_name(), "prodbg.ui.core.v2");
+        assert_eq!(def.apis[1].functions[0].since, None);
+        assert_eq!(def.apis[1].functions[1].since, Some(1));
+        assert_eq!(def.apis[1].functions[2].since, Some(2));
+        assert_eq!(def.apis[1].functions[3].since, Some(2));
+        assert_eq!(def.apis[2].vtable.as_ref().unwrap().version, Some(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "out-of-order [since(1)]")]
+    fn versioned_vtable_rejects_out_of_order_since() {
+        resolved(
+            "#[vtable(\"prodbg.ui.core\", version = 2)]\n\
+             api UiCore {\n\
+                 [since(2)] second()\n\
+                 [since(1)] first()\n\
+             }",
+            "ui_core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "out-of-order [since(1)]")]
+    fn versioned_vtable_rejects_unannotated_slot_after_since_2() {
+        resolved(
+            "#[vtable(\"prodbg.ui.core\", version = 2)]\n\
+             api UiCore {\n\
+                 [since(2)] second()\n\
+                 first()\n\
+             }",
+            "ui_core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "out-of-range [since(3)]")]
+    fn versioned_vtable_rejects_out_of_range_since() {
+        resolved(
+            "#[vtable(\"prodbg.ui.core\", version = 2)]\n\
+             api UiCore { [since(3)] future() }",
+            "ui_core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be >= 1")]
+    fn versioned_vtable_rejects_zero_version_and_since() {
+        resolved(
+            "#[vtable(\"prodbg.ui.core\", version = 0)]\n\
+             api UiCore { text(s: String) }",
+            "ui_core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be >= 1")]
+    fn versioned_vtable_rejects_since_zero() {
+        resolved(
+            "#[vtable(\"prodbg.ui.core\", version = 1)]\n\
+             api UiCore { [since(0)] text(s: String) }",
+            "ui_core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "requires `version = N`")]
+    fn unversioned_vtable_rejects_since() {
+        resolved(
+            "#[vtable(\"prodbg.ui.core\")]\n\
+             api UiCore { [since(1)] text(s: String) }",
+            "ui_core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only supported on #[vtable(..., version = N)]")]
+    fn non_vtable_api_rejects_since() {
+        resolved(
+            "api Core { [since(1)] text(s: String) }",
+            "core.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with")]
+    fn versioned_vtable_rejects_overlapping_unversioned_alias() {
+        resolved(
+            "#[vtable(\"demo.v1\")]\n\
+             api DemoOld { a() }\n\
+             #[vtable(\"demo\", version = 2)]\n\
+             api DemoNew { a()\n [since(2)] b() }",
+            "demo.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with")]
+    fn versioned_vtable_rejects_overlapping_versioned_service_id() {
+        resolved(
+            "#[vtable(\"demo\", version = 2)]\n\
+             api DemoA { a()\n [since(2)] b() }\n\
+             #[vtable(\"demo\", version = 1)]\n\
+             api DemoB { a() }",
+            "demo.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must not already end in `.v<digits>`")]
+    fn versioned_vtable_rejects_pre_versioned_base_id() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\", version = 1)]\n\
+             api UiV1 { a() }",
+            "ui.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be <= 1024")]
+    fn versioned_vtable_rejects_excessive_version() {
+        resolved(
+            "#[vtable(\"demo\", version = 99999)]\n\
+             api Demo { a() }",
+            "demo.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "requires paired [scope_end]")]
+    fn versioned_vtable_rejects_scope_end_after_scope_begin_version() {
+        resolved(
+            "#[vtable(\"demo\", version = 2)]\n\
+             api Demo {\n\
+                 [scope_begin] begin_box()\n\
+                 [since(2)] [scope_end] end_box()\n\
+             }",
+            "demo.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collides with `UiCore metadata`")]
+    fn versioned_vtable_rejects_metadata_macro_collision() {
+        resolved(
+            "#[vtable(\"demo\", version = 1, prefix = \"FL_UI_CORE\")]\n\
+             api UiCore { VERSION() }",
+            "ui_core.def",
         );
     }
 }

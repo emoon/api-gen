@@ -153,6 +153,14 @@ pub struct Config {
     /// from_raw` on those structs and `vtable_host_dir` re-exports
     /// `<path>::<def>::<Struct>` instead of emitting duplicate types.
     pub vtable_host_shared_path: Option<String>,
+    /// Rust trait path (e.g. `Some("crate::ServiceVtable")`) implemented via
+    /// `unsafe impl <Trait> for <Api>` on each raw `#[vtable]` struct, binding it to
+    /// its `SERVICE_NAME_CSTR` at compile time.
+    pub vtable_service_trait: Option<String>,
+    /// Enforce Flowi's ADR-0044 `.def` comment policy (rejects `#NNN`, `ADR`, `.def)`,
+    /// `.h)`, and generator-meta wording in comments). Off by default so hex color
+    /// literals like `#00FF00` in `.def` comments pass.
+    pub enforce_comment_policy: bool,
     /// Rust path of the guard function (`crate::frame_thread::frame_thread_guard`) every façade
     /// forwarder of a `#[frame_context]` api block calls first, as
     /// `let _frame = <path>("<Block>::<fn>");`. It takes the entry-point name and returns a
@@ -318,7 +326,7 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
     let mut api_defs: Vec<ApiDef> = Vec::with_capacity(files.len());
     for path in &files {
         let mut api_def = ApiDef::default();
-        ApiParser::parse_file(path, &mut api_def);
+        ApiParser::parse_file_with_policy(path, &mut api_def, cfg.enforce_comment_policy);
         api_defs.push(api_def);
     }
 
@@ -331,7 +339,7 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
     for dir in &cfg.reference_dirs {
         for path in &defs_in(dir)? {
             let mut api_def = ApiDef::default();
-            ApiParser::parse_file(path, &mut api_def);
+            ApiParser::parse_file_with_policy(path, &mut api_def, cfg.enforce_comment_policy);
             if owned.contains(&api_def.base_filename) {
                 return Err(Error::Config(format!(
                     "reference def {} also exists in api_dir {}; one project owns a def, \
@@ -510,6 +518,7 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
                     &registry,
                     gen_script(cfg),
                     cfg.rust_root.as_deref().unwrap_or("crate"),
+                    cfg.vtable_service_trait.as_deref(),
                     &doc_refs,
                 )
                 .map_err(io(
@@ -788,6 +797,8 @@ mod tests {
             vtable_host_dir: None,
             vtable_host_raw_path: None,
             vtable_host_shared_path: None,
+            vtable_service_trait: None,
+            enforce_comment_policy: false,
             facade_frame_guard: None,
             service_wrapper_dir: Some(wrapper_dir.clone()),
             service_wrapper_raw_path: None,

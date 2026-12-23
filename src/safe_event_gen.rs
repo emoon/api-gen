@@ -825,6 +825,7 @@ impl RawStr {
             &reg,
             "scripts/gen.sh",
             "crate",
+            None,
             &crate::doc_refs::DocRefs::default(),
         )
         .expect("generate");
@@ -1202,6 +1203,7 @@ impl RawStr {
             &reg,
             "scripts/gen.sh",
             "crate",
+            None,
             &crate::doc_refs::DocRefs::default(),
         );
     }

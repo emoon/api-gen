@@ -568,14 +568,22 @@ fn internal_prefix(func: &Function) -> String {
     prefix
 }
 
+struct HostParams {
+    raw: Vec<String>,
+    trait_sig: Vec<String>,
+    decode_stmts: Vec<String>,
+    call_args: Vec<String>,
+}
+
 fn host_param_list(
     raw: &str,
     func: &Function,
     borrowed: &HashSet<&str>,
     pfx: &str,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+) -> HostParams {
     let mut raw_params = vec![format!("{pfx}ctx: *mut core::ffi::c_void")];
     let mut trait_params = vec!["&mut self".to_owned()];
+    let mut decode_stmts = Vec::new();
     let mut call_args = Vec::new();
     for arg in &func.function_args {
         if arg.vtype == VariableType::SelfType {
@@ -601,9 +609,11 @@ fn host_param_list(
         {
             raw_params.push(format!("{ident}: {raw}::RawStr"));
             trait_params.push(format!("{ident}: &str"));
-            call_args.push(format!(
-                "{{ \n                // SAFETY: caller contract guarantees `{ident}` bytes are readable and valid for this call; invalid UTF-8 yields \"\".\n                unsafe {{ {ident}.as_str() }}\n            }}"
+            decode_stmts.push(format!(
+                "// SAFETY: caller contract guarantees `{ident}` bytes are readable and valid for this call; invalid UTF-8 yields \"\"."
             ));
+            decode_stmts.push(format!("let {ident} = unsafe {{ {ident}.as_str() }};"));
+            call_args.push(ident);
         } else if arg.vtype == VariableType::Regular
             && !arg.pointer
             && !arg.const_pointer
@@ -613,10 +623,14 @@ fn host_param_list(
             let ty = RustGen::rust_field_type(raw, arg);
             raw_params.push(format!("{ident}: {ty}"));
             trait_params.push(format!("{ident}: {}<'_>", arg.type_name));
-            call_args.push(format!(
-                "{{ \n                // SAFETY: caller contract guarantees nested `RawStr` views in `{ident}` are valid for this call.\n                unsafe {{ {}::from_raw({ident}) }}\n            }}",
+            decode_stmts.push(format!(
+                "// SAFETY: caller contract guarantees nested `RawStr` views in `{ident}` are valid for this call."
+            ));
+            decode_stmts.push(format!(
+                "let {ident} = unsafe {{ {}::from_raw({ident}) }};",
                 arg.type_name
             ));
+            call_args.push(ident);
         } else {
             let ty = RustGen::rust_field_type(raw, arg);
             raw_params.push(format!("{ident}: {ty}"));
@@ -624,7 +638,12 @@ fn host_param_list(
             call_args.push(ident);
         }
     }
-    (raw_params, trait_params, call_args)
+    HostParams {
+        raw: raw_params,
+        trait_sig: trait_params,
+        decode_stmts,
+        call_args,
+    }
 }
 
 fn write_fallback_expr<W: Write>(
@@ -749,7 +768,8 @@ fn generate_api_host<W: Write>(
     for func in &api.functions {
         let method = RustGen::rust_ident(RustGen::facade_method_name(&func.name));
         let pfx = internal_prefix(func);
-        let (_, trait_params, _) = host_param_list(raw, func, borrowed, &pfx);
+        let params = host_param_list(raw, func, borrowed, &pfx);
+        let trait_params = params.trait_sig;
         let ret = match &func.return_val {
             Some(v) => format!(" -> {}", RustGen::rust_field_type(raw, v)),
             None => String::new(),
@@ -949,7 +969,9 @@ fn generate_api_host<W: Write>(
         let tramp = format!("trampoline_{}", func.name);
         let method = RustGen::rust_ident(RustGen::facade_method_name(&func.name));
         let pfx = internal_prefix(func);
-        let (raw_params, _, call_args) = host_param_list(raw, func, borrowed, &pfx);
+        let params = host_param_list(raw, func, borrowed, &pfx);
+        let (raw_params, decode_stmts, call_args) =
+            (params.raw, params.decode_stmts, params.call_args);
         let ret_suffix = match &func.return_val {
             Some(v) => format!(" -> {}", RustGen::rust_field_type(raw, v)),
             None => String::new(),
@@ -983,6 +1005,9 @@ fn generate_api_host<W: Write>(
         };
         let is_unsafe = host_method_has_raw_ptr(func);
         writeln!(f, "        let {pfx}call = |{pfx}host: &mut H| {{")?;
+        for stmt in &decode_stmts {
+            writeln!(f, "            {stmt}")?;
+        }
         if is_unsafe {
             writeln!(
                 f,
@@ -2116,5 +2141,75 @@ fn exercises_adapter_end_to_end() {{
         assert!(out.contains("fn begin_box(&mut self, width: f32);"), "{out}");
         assert!(out.contains("fn end_box(&mut self);"), "{out}");
         assert!(out.contains("pub const unsafe fn vtable_from_ptr(adapter: *mut Self)"), "{out}");
+    }
+
+    #[test]
+    fn host_trampoline_with_raw_ptr_string_and_config_has_no_unused_unsafe() {
+        let mut def = crate::api_parser::ApiDef::default();
+        crate::api_parser::ApiParser::parse_string(
+            "struct LabelCfg { text: String }\n\
+             #[vtable(\"test.mixed\", version = 1)]\n\
+             api Mixed {\n\
+                 draw(label: String, cfg: LabelCfg, data: [*const u8]) -> u32\n\
+             }",
+            "mixed.def",
+            &mut def,
+        );
+        let mut defs = vec![def];
+        crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Pd", "pd"));
+        let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Pd", "pd"));
+        let dir = std::env::temp_dir().join(format!("api_gen_vtable_no_unused_unsafe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::generate(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &defs,
+            "crate::sys",
+            "test",
+            &doc_refs,
+        )
+        .unwrap());
+        let host_rs = std::fs::read_to_string(dir.join("mixed.rs")).unwrap();
+
+        let Some(rustc) = crate::rust_gen::tests::find_rustc() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let harness = format!(
+            "#![deny(unused_unsafe)]\n\
+             mod sys {{\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct RawStr {{ pub data: *const core::ffi::c_char, pub packed: u64 }}\n\
+                 impl RawStr {{ pub fn borrow(_s: &str) -> Self {{ Self {{ data: core::ptr::null(), packed: 0 }} }} pub unsafe fn as_str<'a>(&self) -> &'a str {{ \"\" }} }}\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct LabelCfg {{ pub text: RawStr }}\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct Mixed {{\n\
+                     pub ctx: *mut core::ffi::c_void,\n\
+                     pub draw: unsafe extern \"C\" fn(*mut core::ffi::c_void, RawStr, LabelCfg, *const u8, u32) -> u32,\n\
+                 }}\n\
+             }}\n\
+             mod host {{\n\
+                 {host_rs}\n\
+             }}\n\
+             struct H;\n\
+             impl host::MixedHost for H {{\n\
+                 unsafe fn draw(&mut self, _label: &str, _cfg: host::LabelCfg<'_>, _data: *const u8, len: u32) -> u32 {{ len }}\n\
+             }}\n\
+             fn main() {{\n\
+                 let _ = host::MixedAdapter::new(H, host::AllowAllMixedPolicy);\n\
+             }}\n"
+        );
+        let src_path = dir.join("harness.rs");
+        let bin_path = dir.join("harness");
+        std::fs::write(&src_path, &harness).unwrap();
+        let compile = Command::new(rustc)
+            .args(["--edition=2021", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .output()
+            .expect("spawn rustc");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            compile.status.success(),
+            "host adapter failed with deny(unused_unsafe):\n{}\n{harness}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
     }
 }

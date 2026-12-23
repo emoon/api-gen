@@ -59,10 +59,10 @@ struct LoweredArgs {
     params: Vec<String>,
     ffi: Vec<String>,
     prelude: Vec<String>,
-    /// Statements that run the caller's own trait implementations (`AsRef::as_ref`,
-    /// `Into::into`) on the safe parameters. The façade surface emits them as plain `let`s
-    /// ahead of the frame guard, so user code never runs while the guard is held; the
-    /// external-consumer surface leaves this empty.
+    /// Statements that run before the frame guard (caller trait conversions such as
+    /// `AsRef::as_ref` / `Into::into`, plus checked `u32` slice-length bindings), so
+    /// user code never runs while the guard is held. The external-consumer surface
+    /// leaves this empty and places checked length bindings in `prelude` instead.
     pre: Vec<String>,
 }
 
@@ -96,6 +96,10 @@ struct ReadRecord {
 /// Clippy's too_many_arguments threshold. A generated forwarder past it gets a
 /// per-method allow - its arity comes from the C prototype it mirrors.
 const CLIPPY_MAX_ARGS: usize = 7;
+
+/// Shared façade parameter type for borrowed `LayoutId<'id>` arguments. Keeping
+/// one constant keeps lowering and `<'id>` signature injection in sync.
+const LAYOUT_ID_PARAM_TY: &str = "impl Into<crate::LayoutId<'id>>";
 
 /// Module-level safety documentation for a generated file that contains unsafe
 /// blocks. The allow is what makes the shared statement satisfy
@@ -185,7 +189,7 @@ impl RustGen {
             && arg.vtype == VariableType::Regular
         {
             return Ok((
-                Some(format!("{}: impl Into<crate::LayoutId>", name)),
+                Some(format!("{name}: {LAYOUT_ID_PARAM_TY}")),
                 format!("{}.into().into_sys()", name),
                 Vec::new(),
             ));
@@ -317,6 +321,38 @@ impl RustGen {
         Ok((Some(format!("{}: {}", name, base)), name, Vec::new()))
     }
 
+    fn ident_key(ident: &str) -> &str {
+        ident.strip_prefix("r#").unwrap_or(ident)
+    }
+
+    fn push_checked_u32_len(
+        surface: LooseSymbolSurface<'_>,
+        func: &Function,
+        lowered: &mut LoweredArgs,
+        used_names: &mut std::collections::HashSet<String>,
+        name: &str,
+    ) -> String {
+        let mut size_ident = format!("{}_size", Self::ident_key(name));
+        while !used_names.insert(Self::ident_key(&size_ident).to_owned()) {
+            size_ident.push('_');
+        }
+        if surface.is_direct_link() {
+            let stmt = if func.return_val.is_none() && !func.is_scope_begin {
+                format!("let Ok({size_ident}) = u32::try_from({name}.len()) else {{ return; }};")
+            } else {
+                format!(
+                    "let {size_ident} = u32::try_from({name}.len()).expect(\"slice length exceeds u32::MAX\");"
+                )
+            };
+            lowered.pre.push(stmt);
+        } else {
+            lowered.prelude.push(format!(
+                "let {size_ident} = u32::try_from({name}.len()).expect(\"slice length exceeds u32::MAX\");"
+            ));
+        }
+        size_ident
+    }
+
     fn lower_loose_symbol_args(
         surface: LooseSymbolSurface<'_>,
         func: &Function,
@@ -329,6 +365,13 @@ impl RustGen {
             prelude: Vec::new(),
             pre: Vec::new(),
         };
+        let mut used_names: std::collections::HashSet<String> = func
+            .function_args
+            .iter()
+            .map(|a| Self::ident_key(&Self::rust_ident(&a.name)).to_owned())
+            .collect();
+        used_names.insert(Self::ident_key(&Self::rust_ident(&func.name)).to_owned());
+        used_names.insert(Self::ident_key(&Self::rust_ident(&func.c_name)).to_owned());
         let mut i = 0;
         while i < func.function_args.len() {
             let arg = &func.function_args[i];
@@ -371,9 +414,20 @@ impl RustGen {
                     .function_args
                     .get(i + 1)
                     .expect("a [slice] arg must be followed by its count arg");
-                lowered
-                    .ffi
-                    .push(format!("{}.len() as {}", name, count.type_name));
+                if count.type_name == "u32" {
+                    let size_ident = Self::push_checked_u32_len(
+                        surface,
+                        func,
+                        &mut lowered,
+                        &mut used_names,
+                        &name,
+                    );
+                    lowered.ffi.push(size_ident);
+                } else {
+                    lowered
+                        .ffi
+                        .push(format!("{}.len() as {}", name, count.type_name));
+                }
                 i += 2;
                 continue;
             }
@@ -422,24 +476,29 @@ impl RustGen {
                     }
                     let packed = format!("{}_frame", name);
                     lowered.params.push(format!("{}: &[impl AsRef<str>]", name));
+                    let size_ident = Self::push_checked_u32_len(
+                        surface,
+                        func,
+                        &mut lowered,
+                        &mut used_names,
+                        &name,
+                    );
                     lowered.pre.push(format!(
                         "let {name}: Vec<&str> = {name}.iter().map(|s| s.as_ref()).collect();"
                     ));
                     lowered.prelude.push(format!(
-                        "let {} = {}::fl_frame_str_array({}.len() as u32);",
+                        "let {} = {}::fl_frame_str_array({size_ident});",
                         packed,
                         Self::loose_symbol_crate_root(surface),
-                        name
                     ));
                     lowered.prelude.push(format!(
-                        "for (i, s) in {}.iter().enumerate() {{ *{}.add(i) = \
+                        "for (i, s) in {name}.iter().take({size_ident} as usize).enumerate() {{ *{}.add(i) = \
                          {}::fl_frame_str(s.as_ptr() as *const core::ffi::c_char, s.len()); }}",
-                        name,
                         packed,
                         Self::loose_symbol_crate_root(surface)
                     ));
                     lowered.ffi.push(packed);
-                    lowered.ffi.push(format!("{}.len() as u32", name));
+                    lowered.ffi.push(size_ident);
                     i += 1;
                     continue;
                 }
@@ -451,15 +510,14 @@ impl RustGen {
                     lowered.params.push(format!("{}: &[{}]", name, elem_ty));
                     lowered.ffi.push(format!("{}.as_ptr()", name));
                 }
-                if func.return_val.is_none() {
-                    let size_ident = format!("{}_size", name);
-                    lowered.pre.push(format!(
-                        "let Ok({size_ident}) = u32::try_from({name}.len()) else {{ return; }};"
-                    ));
-                    lowered.ffi.push(size_ident);
-                } else {
-                    lowered.ffi.push(format!("{}.len() as u32", name));
-                }
+                let size_ident = Self::push_checked_u32_len(
+                    surface,
+                    func,
+                    &mut lowered,
+                    &mut used_names,
+                    &name,
+                );
+                lowered.ffi.push(size_ident);
                 i += 1;
                 continue;
             }
@@ -477,10 +535,10 @@ impl RustGen {
                 if arg.type_name == "LayoutId" && arg.vtype == VariableType::Regular {
                     lowered
                         .params
-                        .push(format!("{}: impl Into<crate::LayoutId>", name));
+                        .push(format!("{name}: {LAYOUT_ID_PARAM_TY}"));
                     lowered
                         .pre
-                        .push(format!("let {name}: crate::LayoutId = {name}.into();"));
+                        .push(format!("let {name}: crate::LayoutId<'_> = {name}.into();"));
                     lowered.ffi.push(format!("{name}.into_sys()"));
                     i += 1;
                     continue;
@@ -1293,6 +1351,7 @@ impl RustGen {
         reg: &TypeRegistry,
         script: &str,
         root: &str,
+        vtable_service_trait: Option<&str>,
         doc_refs: &crate::doc_refs::DocRefs,
     ) -> io::Result<()> {
         let filename = format!("{}/{}.rs", rust_dir, api_def.base_filename);
@@ -1359,7 +1418,7 @@ impl RustGen {
         // `#[vtable(...)]` block emits a `#[repr(C)]` function-pointer struct instead.
         for api in &api_def.apis {
             if let Some(spec) = &api.vtable {
-                Self::generate_vtable_struct(&mut f, root, api, spec)?;
+                Self::generate_vtable_struct(&mut f, root, api, spec, vtable_service_trait)?;
             } else {
                 Self::generate_api_externs(&mut f, root, api)?;
             }
@@ -1369,22 +1428,64 @@ impl RustGen {
         std::fs::write(&filename, doc_refs.to_sys(&source))
     }
 
+    fn write_vtable_version_items<W: Write>(
+        f: &mut W,
+        indent: &str,
+        spec: &VtableSpec,
+        version: u32,
+    ) -> io::Result<()> {
+        let full_service_name = spec.full_service_name();
+        writeln!(f, "{indent}pub const VERSION: u32 = {version};")?;
+        writeln!(
+            f,
+            "{indent}pub const SERVICE_NAME: &'static str = \"{full_service_name}\";"
+        )?;
+        writeln!(
+            f,
+            "{indent}pub const SERVICE_NAME_CSTR: &'static core::ffi::CStr = c\"{full_service_name}\";"
+        )?;
+        writeln!(
+            f,
+            "{indent}pub const COMPAT_SERVICE_NAMES: &'static [&'static core::ffi::CStr] = &["
+        )?;
+        for v in 1..=version {
+            writeln!(f, "{indent}    c\"{}.v{v}\",", spec.service_name)?;
+        }
+        writeln!(f, "{indent}];")?;
+        writeln!(f)?;
+        writeln!(f, "{indent}/// Returns `true` if this table can serve the requested versioned service name")?;
+        writeln!(f, "{indent}/// via its layout-compatible prefix; constructing a full v{version} reference")?;
+        writeln!(f, "{indent}/// still requires an independently verified v{version} layout.")?;
+        writeln!(f, "{indent}#[inline]")?;
+        writeln!(
+            f,
+            "{indent}pub fn matches_service_name(name: &core::ffi::CStr) -> bool {{"
+        )?;
+        writeln!(f, "{indent}    Self::COMPAT_SERVICE_NAMES.contains(&name)")?;
+        writeln!(f, "{indent}}}")
+    }
+
     fn generate_vtable_struct<W: Write>(
         f: &mut W,
         root: &str,
         api: &Api,
         spec: &VtableSpec,
+        vtable_service_trait: Option<&str>,
     ) -> io::Result<()> {
         let const_stem = api.name.to_shouty_snake_case();
+        let full_service_name = spec.full_service_name();
+        if let Some(version) = spec.version {
+            writeln!(f, "pub const {}_VERSION: u32 = {};", const_stem, version)?;
+        }
         writeln!(
             f,
             "pub const {}_SERVICE_NAME: &str = \"{}\";",
-            const_stem, spec.service_name
+            const_stem, full_service_name
         )?;
         writeln!(
             f,
             "pub const {}_SERVICE_NAME_CSTR: &core::ffi::CStr = c\"{}\";",
-            const_stem, spec.service_name
+            const_stem, full_service_name
         )?;
         writeln!(f)?;
 
@@ -1439,6 +1540,28 @@ impl RustGen {
         }
         writeln!(f, "}};")?;
         writeln!(f)?;
+
+        if let Some(version) = spec.version {
+            writeln!(f, "impl {} {{", api.name)?;
+            Self::write_vtable_version_items(f, "    ", spec, version)?;
+            writeln!(f, "}}")?;
+            writeln!(f)?;
+        }
+        if let Some(trait_path) = vtable_service_trait {
+            writeln!(
+                f,
+                "// SAFETY: `{}` is generated from the IDL matching `{}`.",
+                api.name, full_service_name
+            )?;
+            writeln!(f, "unsafe impl {} for {} {{", trait_path, api.name)?;
+            writeln!(
+                f,
+                "    const SERVICE_NAME: &'static core::ffi::CStr = {}_SERVICE_NAME_CSTR;",
+                const_stem
+            )?;
+            writeln!(f, "}}")?;
+            writeln!(f)?;
+        }
         Ok(())
     }
 
@@ -1698,7 +1821,7 @@ impl RustGen {
     }
 
     /// Number of parameters in a rendered signature fragment. Generated types nest
-    /// (`Option<&'a T>`, `impl Into<crate::LayoutId>`), so commas inside angle
+    /// (`Option<&'a T>`, `impl Into<crate::LayoutId<'id>>`), so commas inside angle
     /// brackets do not separate parameters.
     fn param_count(params: &str) -> usize {
         if params.trim().is_empty() {
@@ -1739,9 +1862,18 @@ impl RustGen {
             writeln!(f, "    #[allow(clippy::too_many_arguments)]")?;
         }
         writeln!(f, "    #[inline]")?;
+        let lifetimes = if params.contains(LAYOUT_ID_PARAM_TY) {
+            "<'id>"
+        } else {
+            ""
+        };
         match ret_ty {
-            None => writeln!(f, "    pub fn {}({}) {{", method, params)?,
-            Some(ret) => writeln!(f, "    pub fn {}({}) -> {} {{", method, params, ret)?,
+            None => writeln!(f, "    pub fn {}{}({}) {{", method, lifetimes, params)?,
+            Some(ret) => writeln!(
+                f,
+                "    pub fn {}{}({}) -> {} {{",
+                method, lifetimes, params, ret
+            )?,
         }
         for line in pre {
             writeln!(f, "        {}", line)?;
@@ -2737,16 +2869,20 @@ impl RustGen {
         writeln!(f, "pub struct {}<'a>(&'a {}::{});", api.name, raw, api.name)?;
         writeln!(f)?;
         writeln!(f, "impl<'a> {}<'a> {{", api.name)?;
-        writeln!(
-            f,
-            "    pub const SERVICE_NAME: &'static str = \"{}\";",
-            spec.service_name
-        )?;
-        writeln!(
-            f,
-            "    pub const SERVICE_NAME_CSTR: &'static core::ffi::CStr = c\"{}\";",
-            spec.service_name
-        )?;
+        if let Some(version) = spec.version {
+            Self::write_vtable_version_items(f, "    ", spec, version)?;
+        } else {
+            writeln!(
+                f,
+                "    pub const SERVICE_NAME: &'static str = \"{}\";",
+                spec.service_name
+            )?;
+            writeln!(
+                f,
+                "    pub const SERVICE_NAME_CSTR: &'static core::ffi::CStr = c\"{}\";",
+                spec.service_name
+            )?;
+        }
         writeln!(f)?;
         writeln!(f, "    /// # Safety")?;
         writeln!(
@@ -4227,6 +4363,7 @@ pub(crate) mod tests {
             &reg,
             "scripts/gen.sh",
             "crate",
+            None,
             &crate::doc_refs::DocRefs::default(),
         )
         .expect("generate svc");
@@ -4257,6 +4394,7 @@ pub(crate) mod tests {
             &reg2,
             "scripts/gen.sh",
             "crate",
+            None,
             &crate::doc_refs::DocRefs::default(),
         )
         .expect("generate plain");
@@ -4389,8 +4527,13 @@ pub(crate) mod tests {
             Some("crate::frame_thread::frame_thread_guard"),
         );
         for method in ["show", "note", "pick"] {
+            let marker = if method == "show" {
+                format!("pub fn {method}<'id>(")
+            } else {
+                format!("pub fn {method}(")
+            };
             let body = out
-                .split(&format!("pub fn {method}("))
+                .split(&marker)
                 .nth(1)
                 .unwrap_or_else(|| panic!("{method}: {out}"))
                 .split("\n    }\n")
@@ -4410,7 +4553,7 @@ pub(crate) mod tests {
         }
         assert!(out.contains("let label = label.as_ref();"), "{out}");
         assert!(
-            out.contains("let anchor: crate::LayoutId = anchor.into();"),
+            out.contains("let anchor: crate::LayoutId<'_> = anchor.into();"),
             "{out}"
         );
         assert!(
@@ -5317,8 +5460,8 @@ pub(crate) mod tests {
     /// The façade emitter turns each `api <Domain>` block into `impl <Domain>` of
     /// methods forwarding to `flowi_sys::fl_*`, applying the mechanical conversions
     /// (string -> `impl AsRef<str>` + arena, `#[handle]` passthrough, LayoutId ->
-    /// `impl Into<LayoutId>` + .into().into_sys(), `*T` -> &mut T), while `[manual]` and
-    /// varargs slots are skipped.
+    /// `impl Into<crate::LayoutId<'id>>` + `LayoutId<'_>` + .into().into_sys(), `*T` -> &mut T),
+    /// while `[manual]` and varargs slots are skipped.
     #[test]
     fn facade_emits_forwarding_methods_with_conversions() {
         let def = parse_one(
@@ -5378,7 +5521,7 @@ pub(crate) mod tests {
         );
         assert!(!out.contains("fn raw"), "manual slot skipped");
         assert!(
-            out.contains("pub fn begin(menu_id: impl Into<crate::LayoutId>) -> Option<f32>"),
+            out.contains("pub fn begin<'id>(menu_id: impl Into<crate::LayoutId<'id>>) -> Option<f32>"),
             "LayoutId + option out-param, _impl stripped: {out}"
         );
         assert!(
@@ -5653,8 +5796,12 @@ pub(crate) mod tests {
             "stateless slice param collapses ptr+count: {sout}"
         );
         assert!(
-            sout.contains("fl_ui_list_begin(id, ordered_ids.as_ptr() as *mut core::ffi::c_void, ordered_ids.len() as u32)"),
-            "stateless slice crosses as ptr + len cast to the u32 count width: {sout}"
+            sout.contains("let Ok(ordered_ids_size) = u32::try_from(ordered_ids.len()) else { return; };"),
+            "stateless u32 slice checks length before calling: {sout}"
+        );
+        assert!(
+            sout.contains("fl_ui_list_begin(id, ordered_ids.as_ptr() as *mut core::ffi::c_void, ordered_ids_size)"),
+            "stateless slice crosses as ptr + checked u32 count: {sout}"
         );
 
         let api = def
@@ -5727,8 +5874,18 @@ pub(crate) mod tests {
             !out.contains("&[flowi_sys::RawStr]"),
             "the raw RawStr mirror never reaches a safe signature: {out}"
         );
+        let check_at = out
+            .find("let tabs_size = u32::try_from(tabs.len()).expect(\"slice length exceeds u32::MAX\");")
+            .expect("the string array length is checked once before arena allocation");
+        let collect_at = out
+            .find("let tabs: Vec<&str> = tabs.iter().map(|s| s.as_ref()).collect();")
+            .expect("the caller's AsRef runs before the arena copy");
         assert!(
-            out.contains("let tabs_frame = flowi_sys::fl_frame_str_array(tabs.len() as u32);"),
+            check_at < collect_at,
+            "checked u32 length must run before Vec::collect(): {out}"
+        );
+        assert!(
+            out.contains("let tabs_frame = flowi_sys::fl_frame_str_array(tabs_size);"),
             "the mirror array is reserved from the frame arena: {out}"
         );
         assert!(
@@ -5736,12 +5893,8 @@ pub(crate) mod tests {
             "each string is copied into the reserved frame-arena slot: {out}"
         );
         assert!(
-            out.contains("let tabs: Vec<&str> = tabs.iter().map(|s| s.as_ref()).collect();"),
-            "the caller's AsRef runs before the arena copy: {out}"
-        );
-        assert!(
-            out.contains("flowi_sys::fl_tabs_impl(tabs_frame, tabs.len() as u32"),
-            "String array crosses as the arena pointer + len: {out}"
+            out.contains("flowi_sys::fl_tabs_impl(tabs_frame, tabs_size"),
+            "String array crosses as the arena pointer + checked u32 len: {out}"
         );
         assert!(
             out.contains("points: &[flowi_sys::PolyPoint]"),
@@ -6008,7 +6161,7 @@ pub(crate) mod tests {
             "Drop runs the end slot: {out}"
         );
         assert!(
-            out.contains("pub fn begin(anchor_id: impl Into<crate::LayoutId>, config: flowi_sys::PopupConfig) -> PopupScope {"),
+            out.contains("pub fn begin<'id>(anchor_id: impl Into<crate::LayoutId<'id>>, config: flowi_sys::PopupConfig) -> PopupScope {"),
             "begin returns the guard: {out}"
         );
         assert!(
@@ -6029,7 +6182,7 @@ pub(crate) mod tests {
         );
         assert!(
             out.contains(
-                "pub fn tooltip(anchor_id: impl Into<crate::LayoutId>, text: impl AsRef<str>)"
+                "pub fn tooltip<'id>(anchor_id: impl Into<crate::LayoutId<'id>>, text: impl AsRef<str>)"
             ),
             "non-scope slot generates: {out}"
         );
@@ -6043,9 +6196,9 @@ pub(crate) mod tests {
             return;
         };
         let src = format!(
-            "pub struct LayoutId(pub u64);\n\
-             impl From<&str> for LayoutId {{ fn from(_: &str) -> Self {{ LayoutId(0) }} }}\n\
-             impl LayoutId {{ fn into_sys(self) -> u64 {{ self.0 }} }}\n\
+            "pub struct LayoutId<'a>(pub std::borrow::Cow<'a, str>);\n\
+             impl<'a> From<&'a str> for LayoutId<'a> {{ fn from(s: &'a str) -> Self {{ LayoutId(std::borrow::Cow::Borrowed(s)) }} }}\n\
+             impl LayoutId<'_> {{ fn into_sys(self) -> u64 {{ self.0.len() as u64 }} }}\n\
              pub mod flowi_sys {{\n\
                 #[repr(C)] #[derive(Copy, Clone)] pub struct PopupConfig {{ pub z: i16 }}\n\
                 #[repr(C)] #[derive(Copy, Clone)] pub struct TooltipConfig {{ pub z: i16 }}\n\
@@ -7016,9 +7169,9 @@ pub(crate) mod tests {
         .unwrap();
         assert!(
             out.contains("pub fn submit(&self, samples: &[f32]) -> u32 {")
-                && out.contains("submit(samples.as_ptr(), samples.len() as u32)"),
-            "a counted buffer with a `[slice]` marker crosses as a slice, with no \
-             no-op cast when the element type already matches the ABI's: {out}"
+                && out.contains("let samples_size = u32::try_from(samples.len()).expect(\"slice length exceeds u32::MAX\");")
+                && out.contains("submit(samples.as_ptr(), samples_size)"),
+            "a counted buffer with a `[slice]` marker crosses as a slice with checked u32 length: {out}"
         );
 
         // The mutable form collapses the same way, so the pointer and the count cannot
@@ -8190,6 +8343,7 @@ pub(crate) mod tests {
                 &reg,
                 "scripts/gen.sh",
                 root,
+                None,
                 &crate::doc_refs::DocRefs::new(std::slice::from_ref(def), &crate::naming::FL),
             )
             .expect("raw");
@@ -8450,5 +8604,254 @@ pub(crate) mod tests {
             "vtable Rust harness failed at runtime:\n{}",
             String::from_utf8_lossy(&run.stderr)
         );
+    }
+
+    #[test]
+    fn versioned_vtable_emits_compat_names_and_service_trait_impl() {
+        let v1_def = parse_one(
+            "#[vtable(\"prodbg.ui.core\", version = 1)]\n\
+             api UiCore {\n\
+                 text(label: String)\n\
+             }",
+            "ui_core_v1.def",
+        );
+        let def = parse_one(
+            "#[vtable(\"prodbg.ui.core\", version = 2)]\n\
+             api UiCore {\n\
+                 text(label: String)\n\
+                 [since(2)] score(vals: [*const f32]) -> f32\n\
+             }",
+            "ui_core.def",
+        );
+        let dir = std::env::temp_dir().join(format!("api_gen_rs_ver_vtable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1_reg = crate::layout::TypeRegistry::build(std::slice::from_ref(&v1_def));
+        let v1_refs = crate::doc_refs::DocRefs::new(std::slice::from_ref(&v1_def), &crate::naming::FL);
+        RustGen::generate(
+            dir.to_str().unwrap(),
+            &v1_def,
+            &v1_reg,
+            "test",
+            "crate::v1_sys",
+            Some("crate::ServiceVtable"),
+            &v1_refs,
+        )
+        .expect("v1 raw");
+        let v1_raw_rs = std::fs::read_to_string(dir.join("ui_core_v1.rs")).unwrap();
+        let v1_facade_rs = emit_to_temp("ver_vtable_v1_facade", &v1_def, true, "crate::v1_sys");
+        let reg = crate::layout::TypeRegistry::build(std::slice::from_ref(&def));
+        let doc_refs = crate::doc_refs::DocRefs::new(std::slice::from_ref(&def), &crate::naming::FL);
+        RustGen::generate(
+            dir.to_str().unwrap(),
+            &def,
+            &reg,
+            "test",
+            "crate::sys",
+            Some("crate::ServiceVtable"),
+            &doc_refs,
+        )
+        .expect("raw");
+        let raw_rs = std::fs::read_to_string(dir.join("ui_core.rs")).unwrap();
+        let facade_rs = emit_to_temp("ver_vtable_facade", &def, true, "crate::sys");
+
+        assert!(raw_rs.contains("pub const VERSION: u32 = 2;"), "{raw_rs}");
+        assert!(raw_rs.contains("pub const SERVICE_NAME: &'static str = \"prodbg.ui.core.v2\";"), "{raw_rs}");
+        assert!(raw_rs.contains("unsafe impl crate::ServiceVtable for UiCore {"), "{raw_rs}");
+        assert!(facade_rs.contains("u32::try_from(vals.len()).expect(\"slice length exceeds u32::MAX\")"), "{facade_rs}");
+        assert!(!facade_rs.contains("vals.len() as u32"), "{facade_rs}");
+
+        let Some(rustc) = find_rustc() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let harness = format!(
+            "pub unsafe trait ServiceVtable {{ const SERVICE_NAME: &'static core::ffi::CStr; }}\n\
+             mod v1_sys {{\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct RawStr {{ pub data: *const core::ffi::c_char, pub packed: u64 }}\n\
+                 impl RawStr {{ pub fn borrow(s: &str) -> Self {{ Self {{ data: s.as_ptr().cast(), packed: s.len() as u64 }} }} }}\n\
+                 {v1_raw_rs}\n\
+             }}\n\
+             mod v1_facade {{\n\
+                 {v1_facade_rs}\n\
+             }}\n\
+             mod sys {{\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct RawStr {{ pub data: *const core::ffi::c_char, pub packed: u64 }}\n\
+                 impl RawStr {{ pub fn borrow(s: &str) -> Self {{ Self {{ data: s.as_ptr().cast(), packed: s.len() as u64 }} }} }}\n\
+                 {raw_rs}\n\
+             }}\n\
+             mod facade {{\n\
+                 {facade_rs}\n\
+             }}\n\
+             unsafe extern \"C\" fn text_impl(ctx: *mut core::ffi::c_void, label: sys::RawStr) {{\n\
+                 let count = unsafe {{ &mut *ctx.cast::<u64>() }};\n\
+                 *count += label.packed;\n\
+             }}\n\
+             unsafe extern \"C\" fn score_impl(_ctx: *mut core::ffi::c_void, _vals: *const f32, len: u32) -> f32 {{\n\
+                 len as f32\n\
+             }}\n\
+             fn main() {{\n\
+                 assert_eq!(sys::UiCore::VERSION, 2);\n\
+                 assert_eq!(sys::UiCore::SERVICE_NAME, \"prodbg.ui.core.v2\");\n\
+                 assert_eq!(sys::UiCore::SERVICE_NAME_CSTR, c\"prodbg.ui.core.v2\");\n\
+                 assert_eq!(sys::UiCore::COMPAT_SERVICE_NAMES, &[c\"prodbg.ui.core.v1\", c\"prodbg.ui.core.v2\"]);\n\
+                 assert!(sys::UiCore::matches_service_name(c\"prodbg.ui.core.v1\"));\n\
+                 assert!(sys::UiCore::matches_service_name(c\"prodbg.ui.core.v2\"));\n\
+                 assert!(!sys::UiCore::matches_service_name(c\"prodbg.ui.core.v3\"));\n\
+                 assert_eq!(<sys::UiCore as ServiceVtable>::SERVICE_NAME, c\"prodbg.ui.core.v2\");\n\
+                 assert_eq!(facade::UiCore::VERSION, 2);\n\
+                 assert!(facade::UiCore::matches_service_name(c\"prodbg.ui.core.v1\"));\n\
+                 assert!(!facade::UiCore::matches_service_name(c\"prodbg.ui.core.v3\"));\n\
+                 // v1 client reading a v2 host table via its layout-compatible prefix pointer.\n\
+                 let mut seen = 0u64;\n\
+                 let host_v2 = sys::UiCore {{\n\
+                     ctx: (&mut seen as *mut u64).cast(),\n\
+                     text: text_impl,\n\
+                     score: score_impl,\n\
+                 }};\n\
+                 assert!(sys::UiCore::matches_service_name(v1_sys::UiCore::SERVICE_NAME_CSTR));\n\
+                 assert_eq!(core::mem::offset_of!(sys::UiCore, ctx), core::mem::offset_of!(v1_sys::UiCore, ctx));\n\
+                 assert_eq!(core::mem::offset_of!(sys::UiCore, text), core::mem::offset_of!(v1_sys::UiCore, text));\n\
+                 let prefix_ptr = (&host_v2 as *const sys::UiCore).cast::<v1_sys::UiCore>();\n\
+                 let client_v1 = unsafe {{ v1_facade::UiCore::from_raw(&*prefix_ptr) }};\n\
+                 client_v1.text(\"hello\");\n\
+                 assert_eq!(seen, 5);\n\
+             }}\n"
+        );
+        let src_path = dir.join("ver_vtable_test.rs");
+        let bin_path = dir.join("ver_vtable_test");
+        std::fs::write(&src_path, &harness).unwrap();
+        let compile = std::process::Command::new(rustc)
+            .args(["--edition=2021", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .output()
+            .expect("spawn rustc");
+        assert!(compile.status.success(), "rustc failed:\n{}\n{harness}", String::from_utf8_lossy(&compile.stderr));
+        let run = std::process::Command::new(&bin_path).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(run.status.success(), "runtime failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    #[test]
+    fn service_wrapper_unsized_array_checks_u32_length_in_prelude() {
+        let def = parse_one(
+            "#[attributes(service)]\n\
+             api Arr {\n\
+                 push(vals: [*const u32])\n\
+                 sum(vals: [*const u32]) -> u32\n\
+             }",
+            "arr.def",
+        );
+        let out = RustGen::build_service_wrapper(&def, &crate::naming::FL, None, None, "test")
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.matches("let vals_size = u32::try_from(vals.len()).expect(\"slice length exceeds u32::MAX\");").count() == 2,
+            "{out}"
+        );
+        assert!(out.contains("push(vals.as_ptr(), vals_size)"), "{out}");
+        assert!(out.contains("sum(vals.as_ptr(), vals_size)"), "{out}");
+    }
+
+    #[test]
+    fn checked_u32_len_temp_avoids_shadowing_sibling_param() {
+        let def = parse_one(
+            "#[attributes(service)]\n\
+             api Hash {\n\
+                 submit([slice(f32)] samples: *const f32, count: u32, samples_size: u32) -> u32\n\
+                 submit_kw([slice(f32)] type: *const f32, count: u32, type_size: u32) -> u32\n\
+                 samples_size_([slice(f32)] samples: *const f32, samples_size: u32) -> u32\n\
+             }",
+            "hash_shadow.def",
+        );
+        let out = RustGen::build_service_wrapper(&def, &crate::naming::FL, None, None, "test")
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.contains("let samples_size_ = u32::try_from(samples.len()).expect(\"slice length exceeds u32::MAX\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("submit(samples.as_ptr(), samples_size_, samples_size)"),
+            "caller's samples_size must not be shadowed: {out}"
+        );
+        assert!(
+            out.contains("let type_size_ = u32::try_from(r#type.len()).expect(\"slice length exceeds u32::MAX\");"),
+            "raw-ident slice must normalize r# before forming temp name: {out}"
+        );
+        assert!(
+            out.contains("submit_kw(r#type.as_ptr(), type_size_, type_size)"),
+            "caller's type_size must not be shadowed by r#type temp: {out}"
+        );
+        assert!(
+            out.contains("let samples_size__ = u32::try_from(samples.len()).expect(\"slice length exceeds u32::MAX\");"),
+            "temp name must not shadow callee extern fn: {out}"
+        );
+        assert!(
+            out.contains("samples_size_(samples.as_ptr(), samples_size__)"),
+            "{out}"
+        );
+        let Some(rustc) = find_rustc() else {
+            return;
+        };
+        let harness = format!(
+            "#[no_mangle]\n\
+             extern \"C\" fn submit(_p: *const f32, count: u32, extra: u32) -> u32 {{\n\
+                 assert_eq!(count, 2);\n\
+                 assert_eq!(extra, 99);\n\
+                 count + extra\n\
+             }}\n\
+             #[no_mangle]\n\
+             extern \"C\" fn submit_kw(_p: *const f32, count: u32, extra: u32) -> u32 {{\n\
+                 assert_eq!(count, 3);\n\
+                 assert_eq!(extra, 77);\n\
+                 count + extra\n\
+             }}\n\
+             #[no_mangle]\n\
+             extern \"C\" fn samples_size_(_p: *const f32, count: u32) -> u32 {{\n\
+                 assert_eq!(count, 1);\n\
+                 count * 10\n\
+             }}\n\
+             mod svc {{\n\
+                 {out}\n\
+             }}\n\
+             fn main() {{\n\
+                 let h = svc::Hash::new();\n\
+                 assert_eq!(h.submit(&[1.0, 2.0], 99), 101);\n\
+                 assert_eq!(h.submit_kw(&[1.0, 2.0, 3.0], 77), 80);\n\
+                 assert_eq!(h.samples_size_(&[4.0]), 10);\n\
+             }}\n"
+        );
+        let dir = std::env::temp_dir().join(format!("api_gen_shadow_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("shadow.rs");
+        let bin = dir.join("shadow");
+        std::fs::write(&src, &harness).unwrap();
+        let compile = std::process::Command::new(rustc)
+            .args(["--edition=2021", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .expect("spawn rustc");
+        assert!(compile.status.success(), "rustc failed:\n{}\n{harness}", String::from_utf8_lossy(&compile.stderr));
+        let run = std::process::Command::new(&bin).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(run.status.success(), "runtime failed:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    #[test]
+    fn scope_begin_unsized_array_uses_checked_u32_expect_not_unit_return() {
+        let def = parse_one(
+            "#[vtable(\"test.scope.arr\", version = 1)]\n\
+             api ScopeArr {\n\
+                 [scope_begin] begin_cols(widths: [*const f32])\n\
+                 [scope_end] end_cols()\n\
+             }",
+            "scope_arr.def",
+        );
+        let facade_rs = emit_to_temp("scope_arr_facade", &def, true, "crate::sys");
+        assert!(
+            facade_rs.contains("u32::try_from(widths.len()).expect(\"slice length exceeds u32::MAX\")"),
+            "{facade_rs}"
+        );
+        assert!(!facade_rs.contains("else { return; }"), "{facade_rs}");
     }
 }

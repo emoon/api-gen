@@ -99,12 +99,17 @@ apidef    = { (attributes | frame_context_attr | vtable_attr)* ~ ("api") ~ name 
 // `#[frame_context]` marks a block whose forwarders read or write the global frame
 // context; the Rust façade opens each with the configured frame guard.
 frame_context_attr = { ("#[frame_context]") }
-// `#[vtable("<service.id>")]` or `#[vtable("<service.id>", prefix = "<macro_prefix>")]`:
+// `#[vtable("<service.id>")]`, optionally with `prefix = "<macro_prefix>"` and/or
+// `version = <N>` (LightWave-style additive versioning, N >= 1):
 // emits a LightWave-style service function-pointer table (with leading `void* ctx`),
 // C call macros (`<prefix>_<fn>(api, ...)`), and a safe Rust wrapper instead of
 // exported direct-link symbols. Every host slot must finish reading or copy any
 // borrowed `String`/pointer argument before returning, and all slots must be non-null.
-vtable_attr = { ("#[vtable(") ~ vtable_quoted_id ~ ((",") ~ ("prefix") ~ ("=") ~ vtable_quoted_prefix)? ~ (")]") }
+vtable_attr = { ("#[vtable(") ~ vtable_quoted_id ~ ((",") ~ vtable_opt)* ~ (")]") }
+vtable_opt = { vtable_prefix_opt | vtable_version_opt }
+vtable_prefix_opt = { ("prefix") ~ ("=") ~ vtable_quoted_prefix }
+vtable_version_opt = { ("version") ~ ("=") ~ positive_int }
+positive_int = @{ ASCII_DIGIT+ }
 vtable_quoted_id = ${ "\"" ~ vtable_service_id ~ "\"" }
 vtable_quoted_prefix = ${ "\"" ~ name ~ "\"" }
 vtable_service_id = @{ (('a'..'z') | ('A'..'Z') | ('0'..'9') | "." | "_" | "-")+ }
@@ -112,7 +117,7 @@ apifnlist = { (doc_comment | api_proj_fn | apifn)* }
 // `from SourceApi::slot [as name]([out] arg, other: NewType) -> ResultStruct`
 // projects a slot from an existing (possibly reference_dirs) `api` block into a
 // `#[vtable(...)]` service without duplicating its definition.
-api_proj_fn = { ("from") ~ name ~ ("::") ~ name ~ proj_as? ~ ("(" ~ api_proj_args? ~ ")")? ~ retexp? }
+api_proj_fn = { since_typ? ~ ("from") ~ name ~ ("::") ~ name ~ proj_as? ~ ("(" ~ api_proj_args? ~ ")")? ~ retexp? }
 proj_as = { as_kw ~ name }
 as_kw = @{ "as" ~ !("_" | ASCII_ALPHANUMERIC) }
 api_proj_args = { api_proj_arg ~ ((",") ~ api_proj_arg)* ~ (",")? }
@@ -140,7 +145,7 @@ out_proj_arg = { ("[out]") ~ name }
 // the C prototype, call macro, and export entry are emitted as usual, but no
 // Rust binding or wrapper — the marker comes off when a Rust consumer arrives.
 // None of these markers alter the C / sys output.
-apifn     = { (manual_typ | drop_typ | const_typ | rename_typ | rust_doc_typ | scope_begin_typ | scope_end_typ | borrowed_typ | retained_typ | transfer_typ | status_typ | thread_safe_typ | c_only_typ | frame_typ)* ~ name ~ ("(") ~ apiargs? ~ (")") ~ retexp? }
+apifn     = { (since_typ | manual_typ | drop_typ | const_typ | rename_typ | rust_doc_typ | scope_begin_typ | scope_end_typ | borrowed_typ | retained_typ | transfer_typ | status_typ | thread_safe_typ | c_only_typ | frame_typ)* ~ name ~ ("(") ~ apiargs? ~ (")") ~ retexp? }
 apiargs   = { apiarg ~ ((",") ~ apiarg)* }
 // A `[slice(T)]` / `[slice_mut(T)]` data arg and its immediately-following
 // count arg collapse to one `&[T]` / `&mut [T]` Rust façade param (`slice_arg`,
@@ -209,6 +214,7 @@ attributes   = { ("#[attributes(") ~ namelist ~ (")]") }
 handle       = { ("#[handle(") ~ vtype ~ (",") ~ ("invalid") ~ ("=") ~ name_or_num ~ (")]") }
 
 drop_typ     = { ("[drop]") }
+since_typ    = { ("[since(") ~ positive_int ~ (")]") }
 manual_typ   = { ("[manual]") }
 borrowed_typ = { ("[borrowed]") }
 retained_typ = { ("[retained]") }

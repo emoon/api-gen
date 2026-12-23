@@ -781,10 +781,21 @@ impl Cgen {
         emit_layout_pins: bool,
     ) -> io::Result<()> {
         let struct_name = naming.c_type(&api.name);
-        let const_name = format!("{}_SERVICE_NAME", struct_name.to_shouty_snake_case());
         let inline_stem = format!("{}_call", struct_name.to_snake_case());
 
-        writeln!(f, "#define {} \"{}\"", const_name, spec.service_name)?;
+        if let Some(version) = spec.version {
+            let api_stem = struct_name.to_shouty_snake_case();
+            writeln!(f, "#define {}_VERSION {}", api_stem, version)?;
+            writeln!(
+                f,
+                "#define {}_SERVICE \"{}\"",
+                api_stem,
+                spec.full_service_name()
+            )?;
+        } else {
+            let const_name = format!("{}_SERVICE_NAME", struct_name.to_shouty_snake_case());
+            writeln!(f, "#define {} \"{}\"", const_name, spec.service_name)?;
+        }
         writeln!(f)?;
 
         Self::write_comment(f, &api.doc_comments, 0)?;
@@ -811,7 +822,8 @@ impl Cgen {
         )?;
         writeln!(
             f,
-            "// non-reentrant, and on the owning thread, pass readable immutable FlString views"
+            "// non-reentrant, and on the owning thread, pass readable immutable {} views",
+            naming.c_string_type()
         )?;
         writeln!(
             f,
@@ -1194,15 +1206,23 @@ fn callback_values(api_def: &ApiDef) -> impl Iterator<Item = &Variable> {
         .flat_map(|cb| cb.function_args.iter().chain(cb.return_val.iter()))
 }
 
-/// Suffix of the by-value struct types a designated-initializer convenience macro
+/// Suffixes of the by-value struct types a designated-initializer convenience macro
 /// builds: config bags a caller fills field by field. Handles, ids, colors, events
 /// and other whole values are passed as plain expressions and never wrapped.
-const CONFIG_TYPE_SUFFIX: &str = "Config";
+const CONFIG_TYPE_SUFFIXES: &[&str] = &["Config", "Options"];
 
 /// Whether an api slot gets a designated-initializer convenience macro. A
-/// `#[attributes(service)]` block and a `[scope_end]` slot never do.
+/// `#[attributes(service)]` block and a `[scope_end]` slot never do. `*Options`
+/// structs only get a shorthand macro on `_impl` slots so non-`_impl` functions
+/// taking typed `*Options` values (such as `fl_image_load_mount`) stay unshadowed.
 pub(crate) fn has_convenience_macro(api: &Api, func: &Function) -> bool {
-    !api.is_service && !func.is_scope_end && convenience_config_arg(func).is_some()
+    if api.is_service || func.is_scope_end {
+        return false;
+    }
+    let Some(cfg) = convenience_config_arg(func) else {
+        return false;
+    };
+    cfg.type_name.ends_with("Config") || func.name.ends_with("_impl")
 }
 
 pub(crate) fn direct_typed_macro_name(api: &Api, func: &Function) -> Option<String> {
@@ -1246,8 +1266,8 @@ pub(crate) fn c_call_name(api: &Api, func: &Function) -> String {
 
 /// The trailing by-value config struct of an api slot, if any - the arg a
 /// designated-initializer convenience macro builds from __VA_ARGS__. It is the
-/// last non-self arg and must be a by-value generated struct named *Config:
-/// VariableType::Regular, not a pointer, and not an array. A
+/// last non-self arg and must be a by-value generated struct named `*Config` or
+/// `*Options`: VariableType::Regular, not a pointer, and not an array. A
 /// `callback <Name>` arg is a named type too but a function-pointer typedef, not
 /// designated-initializable, so it is excluded explicitly via is_callback.
 pub(crate) fn convenience_config_arg(func: &Function) -> Option<&Variable> {
@@ -1261,7 +1281,9 @@ pub(crate) fn convenience_config_arg(func: &Function) -> Option<&Variable> {
         && !last.pointer
         && !last.const_pointer
         && last.array.is_none();
-    let config_named = last.type_name.ends_with(CONFIG_TYPE_SUFFIX);
+    let config_named = CONFIG_TYPE_SUFFIXES
+        .iter()
+        .any(|suffix| last.type_name.ends_with(suffix));
     (by_value_struct && config_named).then_some(last)
 }
 
@@ -3388,5 +3410,86 @@ mod tests {
         let mixed_hdr = std::fs::read_to_string(dir.join("ui/mixed.h")).expect("read");
         assert!(mixed_hdr.contains("fl_api.h"), "{mixed_hdr}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versioned_vtable_header_uses_unversioned_names_and_configured_string_type() {
+        let mut naming = crate::naming::Naming::new("Pd", "pd");
+        naming.string_type = Some(std::borrow::Cow::Borrowed("PdString"));
+        naming.string_include = Some(std::borrow::Cow::Borrowed("prodbg/string.h"));
+        let def = parse_one(
+            "#[module(ui)]\n\
+             #[attributes(Default)]\n\
+             struct PanelOptions { border: bool }\n\
+             #[vtable(\"prodbg.ui.core\", version = 2)]\n\
+             api UiCore {\n\
+                 text(label: String)\n\
+                 [since(2)] panel_impl(opts: PanelOptions)\n\
+             }",
+            "ui_core.def",
+        );
+        let defs = [def];
+        let doc_refs = crate::doc_refs::DocRefs::new(&defs, &naming);
+        let type_loc = BTreeMap::new();
+        let dir = std::env::temp_dir().join(format!("api_gen_c_ver_vtable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Cgen::generate_header(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &type_loc,
+            &naming,
+            Some("prodbg"),
+            true,
+            None,
+            "test",
+            None,
+            &doc_refs,
+        )
+        .expect("generate versioned vtable header");
+        let hdr = std::fs::read_to_string(dir.join("ui/ui_core.h")).expect("read");
+        assert!(hdr.contains("#define PD_UI_CORE_VERSION 2"), "{hdr}");
+        assert!(hdr.contains("#define PD_UI_CORE_SERVICE \"prodbg.ui.core.v2\""), "{hdr}");
+        assert!(hdr.contains("typedef struct PdUiCore {"), "{hdr}");
+        assert!(hdr.contains("#define pd_text("), "{hdr}");
+        assert!(hdr.contains("#define pd_panel(_fl_vtable__, ...)"), "{hdr}");
+        assert!(hdr.contains("immutable PdString views"), "{hdr}");
+        assert!(!hdr.contains("FlString"), "{hdr}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn options_struct_suffix_gets_c_convenience_macro() {
+        let def = parse_one(
+            "struct PlotOptions { lines: bool }\n\
+             api Plot {\n\
+                 draw_impl(opts: PlotOptions)\n\
+                 load_mount(mount: u32, opts: PlotOptions)\n\
+             }",
+            "plot.def",
+        );
+        let mut buf = Vec::new();
+        Cgen::generate_api_decls(&mut buf, &def.apis[0], &crate::naming::FL).expect("api decls");
+        let out = String::from_utf8(buf).expect("utf8");
+        assert!(
+            out.contains("#define fl_plot_draw(...) fl_plot_draw_impl((FlPlotOptions) { __VA_ARGS__ })"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("#define fl_plot_load_mount("),
+            "non-_impl *Options function must not be shadowed by a macro: {out}"
+        );
+        if let Some(cc) = find_cc() {
+            let tu = format!(
+                "#define FL_API\n#include <stdbool.h>\n#include <stdint.h>\n\
+                 typedef struct FlPlotOptions {{ bool lines; }} FlPlotOptions;\n\
+                 {out}\n\
+                 void call(FlPlotOptions opts) {{\n\
+                     fl_plot_draw(.lines = true);\n\
+                     fl_plot_draw_impl(opts);\n\
+                     fl_plot_load_mount(1, opts);\n\
+                 }}\n"
+            );
+            assert!(compile_tu(cc, "options_no_shadow", &tu), "C TU failed:\n{tu}");
+        }
     }
 }
