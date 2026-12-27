@@ -457,6 +457,9 @@ pub struct Api {
     /// service function-pointer struct (`void* ctx` + fn ptrs), C call macros, and a safe
     /// Rust wrapper instead of exported direct-link symbols.
     pub vtable: Option<VtableSpec>,
+    /// `#[manual]`: suppress Rust façade struct/`Drop`/impl emission for this block while
+    /// keeping C headers, linker exports, and raw `sys` bindings unchanged.
+    pub is_manual: bool,
 }
 
 /// A `callback <Name>(args) -> ret` construct: a named C function-pointer typedef
@@ -1311,6 +1314,14 @@ impl ApiParser {
                     }
                     api.frame_context = Some(kind);
                 }
+                Rule::manual_attr => {
+                    assert!(
+                        !api.is_manual,
+                        "{}: duplicate #[manual] on api block",
+                        def_file
+                    );
+                    api.is_manual = true;
+                }
                 Rule::vtable_attr => {
                     assert!(
                         api.vtable.is_none(),
@@ -1376,6 +1387,14 @@ impl ApiParser {
                 Rule::apifnlist => api.functions = Self::fill_api_fn_list(entry),
                 _ => (),
             }
+        }
+
+        if api.is_manual {
+            assert!(
+                !api.is_service,
+                "{}: api `{}` cannot combine #[manual] with #[attributes(service)]",
+                def_file, api.name
+            );
         }
 
         if api.vtable.is_some() {
@@ -2940,10 +2959,12 @@ impl ApiParser {
                     }
                 }
                 let inline_stem = format!("{}_call", naming.c_type(&api.name).to_snake_case());
+                let facade_emits = crate::rust_gen::RustGen::facade_emits_api(api);
                 let mut rust_fields: HashSet<String> = ["ctx".to_owned()].into_iter().collect();
                 let mut rust_methods =
                     crate::rust_gen::RustGen::vtable_reserved_method_names(spec.version.is_some());
                 let mut guard_names: HashMap<String, &str> = HashMap::new();
+                let mut guard_ends: HashSet<&str> = HashSet::new();
                 let mut paired_ends: HashSet<&str> = HashSet::new();
 
                 let borrowed = crate::vtable_host_gen::borrowed_structs(def, api_defs);
@@ -3053,7 +3074,7 @@ impl ApiParser {
                                 def.filename, api.name, func.name
                             )
                         });
-                        let is_new_end = paired_ends.insert(end_fn.name.as_str());
+                        paired_ends.insert(end_fn.name.as_str());
                         if spec.version.is_some() {
                             let begin_since = func.since.unwrap_or(1);
                             let end_since = end_fn.since.unwrap_or(1);
@@ -3063,7 +3084,10 @@ impl ApiParser {
                                 def.filename, api.name, func.name, begin_since, end_fn.name, end_since, begin_since
                             );
                         }
-                        if is_new_end {
+                        if facade_emits
+                            && crate::rust_gen::RustGen::facade_generates(func)
+                            && guard_ends.insert(end_fn.name.as_str())
+                        {
                             let guard_name =
                                 crate::rust_gen::RustGen::vtable_scope_guard_name(api, end_fn);
                             if let Some(prev_end) =
@@ -3124,8 +3148,9 @@ impl ApiParser {
                         raw_field
                     );
 
-                    if func.func_type != FunctionType::Manual && !func.is_c_only {
-                        let omit_scope_end = func.is_scope_end && spec.version.is_some();
+                    if facade_emits && crate::rust_gen::RustGen::facade_generates(func) {
+                        let omit_scope_end = spec.version.is_some()
+                            && crate::rust_gen::RustGen::vtable_scope_end_has_guard(api, func);
                         if !omit_scope_end {
                             let has_shorthand =
                                 crate::rust_gen::RustGen::has_vtable_default_shorthand(
@@ -5958,6 +5983,69 @@ mod tests {
         resolved(
             "api Bad { [frame(open_frame)] [frame(live_context)] ping() }",
             "bad.def",
+        );
+    }
+
+    #[test]
+    fn manual_attr_parses_on_api_block() {
+        let def = resolved(
+            "#[manual]\napi HandWritten { ping() -> u32 }\n\
+             #[manual] #[frame_context]\napi FramedManual { pong() }\n\
+             api Generated { ok() }",
+            "manual.def",
+        );
+        assert!(def.apis[0].is_manual);
+        assert!(def.apis[1].is_manual);
+        assert_eq!(def.apis[1].frame_context, Some(FrameGuardKind::Default));
+        assert!(!def.apis[2].is_manual);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate #[manual]")]
+    fn manual_attr_rejects_duplicate() {
+        resolved("#[manual] #[manual] api Bad { ping() }", "bad.def");
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot combine #[manual] with #[attributes(service)]")]
+    fn manual_attr_rejects_service_combination() {
+        resolved(
+            "#[manual] #[attributes(service)] api Bad { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    fn manual_vtable_allows_facade_reserved_slot_name() {
+        let def = resolved(
+            "#[manual]\n#[vtable(\"svc.v1\")]\napi Svc { as_raw() -> u32 }",
+            "svc.def",
+        );
+        assert!(def.apis[0].is_manual);
+        assert_eq!(def.apis[0].functions[0].name, "as_raw");
+    }
+
+    #[test]
+    fn vtable_allows_manual_impl_slot_when_not_generating_host_adapter() {
+        let def = resolved(
+            "#[vtable(\"svc.v1\")]\napi Svc { ping() [manual] ping_impl() }",
+            "svc.def",
+        );
+        assert_eq!(def.apis[0].functions.len(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "generates duplicate Rust method `as_raw`")]
+    fn versioned_vtable_rejects_manual_scope_begin_with_reserved_scope_end_name() {
+        resolved(
+            "#[vtable(\"flowi.svc\", version = 1)]\n\
+             api Svc {\n\
+                 [manual] [scope_begin(end = as_raw)]\n\
+                 begin()\n\
+                 [scope_end]\n\
+                 as_raw()\n\
+             }",
+            "svc.def",
         );
     }
 }

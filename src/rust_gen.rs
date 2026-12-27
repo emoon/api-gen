@@ -1842,16 +1842,29 @@ impl RustGen {
         !func.has_varargs && !func.is_c_only
     }
 
-    /// The slots the stateless façade of api emits as methods. A service block and a
-    /// block with a `[drop]` slot have none, and a `[transfer]` destroy slot is never
-    /// one.
+    /// Whether an `api` block participates in Rust façade emission: excludes
+    /// `#[attributes(service)]` blocks (owned by the service-wrapper pass),
+    /// `#[manual]` blocks, and non-empty blocks where every slot is `[manual]`.
+    pub(crate) fn facade_emits_api(api: &Api) -> bool {
+        !api.is_service
+            && !api.is_manual
+            && (api.functions.is_empty()
+                || api
+                    .functions
+                    .iter()
+                    .any(|func| func.func_type != FunctionType::Manual))
+    }
+
+    /// The slots the stateless façade of api emits as methods. A service block, a
+    /// manual block, and a block with a `[drop]` slot have none, and a `[transfer]`
+    /// destroy slot is never one.
     pub(crate) fn stateless_methods(api: &Api) -> impl Iterator<Item = &Function> {
         let destroy: std::collections::HashSet<&str> = api
             .functions
             .iter()
             .filter_map(|func| func.transfer_free.as_deref())
             .collect();
-        let stateless = !api.is_service && Self::api_drop_fn(api).is_none();
+        let stateless = Self::facade_emits_api(api) && Self::api_drop_fn(api).is_none();
         api.functions.iter().filter(move |func| {
             stateless && Self::facade_generates(func) && !destroy.contains(func.name.as_str())
         })
@@ -1861,7 +1874,7 @@ impl RustGen {
     /// (`[manual]`), the varargs slots (inexpressible / bespoke), `[c_only]`
     /// slots (no Rust consumer), and slots taking an extern opaque dep
     /// (uncallable from safe code).
-    fn facade_generates(func: &Function) -> bool {
+    pub(crate) fn facade_generates(func: &Function) -> bool {
         func.func_type != FunctionType::Manual
             && !func.has_varargs
             && !func.is_c_only
@@ -2016,10 +2029,11 @@ impl RustGen {
         raii_handles.get(var.type_name.as_str()).copied()
     }
 
-    /// Map each opaque handle type owned by a unique non-service, non-vtable RAII
-    /// `[drop]` façade block emitted in this run (excluding `reference_dirs` defs)
-    /// to `(module, facade_name)`. Ambiguous handles claimed by multiple distinct
-    /// emitted façades are omitted.
+    /// Map each opaque handle type owned by a unique emitted non-service,
+    /// non-vtable RAII `[drop]` façade block (excluding `reference_dirs` defs
+    /// and suppressed `#[manual]` / all-`[manual]` blocks) to `(module,
+    /// facade_name)`. Ambiguous handles claimed by multiple distinct emitted
+    /// façades are omitted.
     pub(crate) fn raii_handle_facades(all_defs: &[ApiDef]) -> HashMap<&str, (&str, &str)> {
         let opaque_structs: HashSet<&str> = all_defs
             .iter()
@@ -2034,7 +2048,7 @@ impl RustGen {
                 continue;
             }
             for api in &def.apis {
-                if api.is_service || api.vtable.is_some() {
+                if !Self::facade_emits_api(api) || api.vtable.is_some() {
                     continue;
                 }
                 let Some(drop_fn) = Self::api_drop_fn(api) else {
@@ -2857,9 +2871,13 @@ impl RustGen {
     // close that consumes the guard by value (and drops it), so a double
     // close is a compile error rather than a runtime double end.
 
-    /// The `[scope_begin]` slot of an api block, if any.
+    /// The `[scope_begin]` slot of an api block that the façade generates, if any.
+    /// A `[manual] [scope_begin]` slot keeps its own hand-written wrapper, so no
+    /// `<Domain>Scope` guard is emitted for it.
     fn api_scope_begin_fn(api: &Api) -> Option<&Function> {
-        api.functions.iter().find(|func| func.is_scope_begin)
+        api.functions
+            .iter()
+            .find(|func| func.is_scope_begin && Self::facade_generates(func))
     }
 
     /// The `[scope_end]` slot of an api block, if any.
@@ -3080,6 +3098,18 @@ impl RustGen {
         names
     }
 
+    /// Whether a vtable `[scope_end]` slot is closed via a generated scope guard
+    /// (at least one generated `[scope_begin]` slot in `api` pairs with it).
+    pub(crate) fn vtable_scope_end_has_guard(api: &Api, end_fn: &Function) -> bool {
+        end_fn.is_scope_end
+            && api.functions.iter().any(|f| {
+                f.is_scope_begin
+                    && Self::facade_generates(f)
+                    && ApiParser::vtable_scope_end(api, f)
+                        .is_some_and(|paired| paired.name == end_fn.name)
+            })
+    }
+
     pub(crate) fn resolve_vtable_scope_names(
         api: &Api,
         omit_scope_end: bool,
@@ -3095,7 +3125,9 @@ impl RustGen {
                 }
             };
         for func in &api.functions {
-            if !Self::facade_generates(func) || (func.is_scope_end && omit_scope_end) {
+            if !Self::facade_generates(func)
+                || (omit_scope_end && Self::vtable_scope_end_has_guard(api, func))
+            {
                 continue;
             }
             let shorthand = Self::has_vtable_default_shorthand(func, borrowed_configs);
@@ -3447,7 +3479,7 @@ impl RustGen {
         let mut scope_guard_by_begin: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         for func in &api.functions {
-            if func.is_scope_begin {
+            if func.is_scope_begin && Self::facade_generates(func) {
                 if let Some(end_fn) = ApiParser::vtable_scope_end(api, func) {
                     let idx = *end_idx_by_name
                         .entry(end_fn.name.as_str())
@@ -3793,18 +3825,28 @@ impl RustGen {
         emit_vtable_from_raw: bool,
         doc_refs: &crate::doc_refs::DocRefs,
     ) -> Result<bool, FacadeEmitError> {
-        // A `#[attributes(service)]` block has no direct-link façade: the
-        // external-consumer wrapper pass owns that surface.
+        // Service and manual blocks have no direct-link façade.
         let mirrors: Vec<&Struct> = api_def.structs.iter().filter(|s| s.is_mirror()).collect();
+        let facade_apis: Vec<&Api> = api_def
+            .apis
+            .iter()
+            .filter(|api| Self::facade_emits_api(api))
+            .collect();
+        // When `vtable_host_shared_path` is enabled (`emit_vtable_from_raw`), the host
+        // adapter re-exports borrowed config structs from this façade module even if
+        // the vtable wrapper itself is `#[manual]`.
+        let needs_vtable_borrowed = facade_apis.iter().any(|a| a.vtable.is_some())
+            || (emit_vtable_from_raw && api_def.apis.iter().any(|a| a.vtable.is_some()));
+        let vtable_borrowed = if needs_vtable_borrowed {
+            crate::vtable_host_gen::borrowed_structs(api_def, all_defs)
+        } else {
+            Vec::new()
+        };
         let any = !mirrors.is_empty()
-            || api_def
-                .apis
-                .iter()
-                .filter(|api| !api.is_service)
-                .any(|api| {
-                    Self::api_drop_fn(api).is_some()
-                        || api.functions.iter().any(Self::facade_generates)
-                });
+            || !vtable_borrowed.is_empty()
+            || facade_apis.iter().any(|api| {
+                Self::api_drop_fn(api).is_some() || api.functions.iter().any(Self::facade_generates)
+            });
         if !any {
             return Ok(false);
         }
@@ -3823,12 +3865,7 @@ impl RustGen {
             }
         }
 
-        let has_vtable = api_def.apis.iter().any(|a| a.vtable.is_some());
-        let vtable_borrowed = if has_vtable {
-            crate::vtable_host_gen::borrowed_structs(api_def, all_defs)
-        } else {
-            Vec::new()
-        };
+        let has_vtable = needs_vtable_borrowed;
         let vtable_borrowed_names: std::collections::HashSet<&str> =
             vtable_borrowed.iter().map(|s| s.name.as_str()).collect();
         let vtable_defaultable_borrowed = if has_vtable {
@@ -3847,21 +3884,24 @@ impl RustGen {
                 &vtable_borrowed_names,
             );
         }
+        let facade_borrowed_names = if has_vtable {
+            crate::vtable_host_gen::facade_borrowed_struct_names(&facade_apis, &vtable_borrowed)
+        } else {
+            std::collections::HashSet::new()
+        };
         for sdef in &vtable_borrowed {
             crate::vtable_host_gen::write_borrowed_struct(
                 f,
                 raw,
                 sdef,
                 &vtable_borrowed_names,
+                !facade_borrowed_names.contains(sdef.name.as_str()),
                 emit_vtable_from_raw,
                 all_defs,
             )?;
         }
 
-        for api in &api_def.apis {
-            if api.is_service {
-                continue;
-            }
+        for api in &facade_apis {
             if let Some(spec) = &api.vtable {
                 Self::generate_vtable_facade(
                     f,
@@ -3971,8 +4011,8 @@ impl RustGen {
         let body = doc_refs.to_rust(&body);
         let filename = format!("{}/{}.rs", fl_ui_gen_dir, api_def.base_filename);
         let mut out = BufWriter::new(File::create(&filename)?);
-        let pure_vtable = !api_def.apis.is_empty()
-            && api_def.apis.iter().all(|a| a.vtable.is_some())
+        let pure_vtable = !facade_apis.is_empty()
+            && facade_apis.iter().all(|a| a.vtable.is_some())
             && !api_def.structs.iter().any(|s| s.is_mirror());
         let header = if pure_vtable && body.contains("unsafe {") {
             format!(
@@ -3991,9 +4031,8 @@ impl RustGen {
         Ok(true)
     }
 
-    /// The tree-wide dead-code allow a full-API sys mirror opts into
-    /// (Config::rust_allow_dead_code); a 1:1 consumer tree omits it so orphaned
-    /// bindings warn.
+    /// Emit `#![allow(dead_code)]` atop a generated tree's `mod.rs` when enabled
+    /// (via `Config::rust_allow_dead_code` or `Config::facade_allow_dead_code`).
     fn write_mirror_allow<W: Write>(f: &mut W, allow_dead_code: bool) -> io::Result<()> {
         if allow_dead_code {
             writeln!(
@@ -10798,6 +10837,218 @@ pub(crate) mod tests {
             run.status.success(),
             "edge scopes harness failed at runtime:\n{}",
             String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    fn manual_scope_begin_suppresses_scope_guard_while_keeping_other_methods() {
+        let def = parse_one(
+            "api Popup {\n\
+                 [manual] [scope_begin]\n\
+                 begin(id: String) -> bool\n\
+                 [scope_end]\n\
+                 end()\n\
+                 is_open(id: String) -> bool\n\
+             }",
+            "popup.def",
+        );
+        let facade = emit_to_temp("manual_scope_begin", &def, true, "flowi_sys");
+
+        assert!(
+            !facade.contains("PopupScope"),
+            "manual [scope_begin] must suppress PopupScope guard and Drop:\n{facade}"
+        );
+        assert!(
+            !facade.contains("impl Drop"),
+            "manual [scope_begin] must suppress Drop impl:\n{facade}"
+        );
+        assert!(
+            !facade.contains("pub fn begin("),
+            "manual [scope_begin] slot itself stays skipped:\n{facade}"
+        );
+        assert!(
+            facade.contains("pub struct Popup;"),
+            "domain façade struct should still be emitted:\n{facade}"
+        );
+        assert!(
+            facade.contains("pub fn is_open("),
+            "other generated methods should remain:\n{facade}"
+        );
+        assert!(
+            facade.contains("pub fn end()"),
+            "non-manual [scope_end] should emit without referencing PopupScope:\n{facade}"
+        );
+    }
+
+    #[test]
+    fn manual_api_block_and_all_manual_slots_suppress_facade_and_raii_lowering() {
+        let mut manual_block = ApiDef::default();
+        ApiParser::parse_string(
+            "#[attributes(Opaque)]\n\
+             struct Handle {}\n\
+             #[manual]\n\
+             api Handle {\n\
+                 create() -> *Handle\n\
+                 [drop]\n\
+                 destroy(h: *Handle)\n\
+                 ping(h: *Handle) -> u32\n\
+             }",
+            "manual_handle.def",
+            &mut manual_block,
+        );
+        let mut all_manual_slots = ApiDef::default();
+        ApiParser::parse_string(
+            "#[attributes(Opaque)]\n\
+             struct OtherHandle {}\n\
+             api OtherHandle {\n\
+                 [manual]\n\
+                 create() -> *OtherHandle\n\
+                 [manual] [drop]\n\
+                 destroy(h: *OtherHandle)\n\
+             }",
+            "all_manual_handle.def",
+            &mut all_manual_slots,
+        );
+        let mut mirror_def = ApiDef::default();
+        ApiParser::parse_string(
+            "#[attributes(Mirror)]\n\
+             struct HolderConfig {\n\
+                 a: *Handle,\n\
+                 b: *OtherHandle,\n\
+             }",
+            "holder.def",
+            &mut mirror_def,
+        );
+        let mut defs = vec![manual_block, all_manual_slots, mirror_def];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+        let doc_refs = crate::doc_refs::DocRefs::new(&defs, &crate::naming::FL);
+
+        assert!(
+            RustGen::raii_handle_facades(&defs).is_empty(),
+            "suppressed RAII blocks must not advertise non-existent façade types"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_manual_api_blocks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let emitted_manual = RustGen::generate_facade_with_defs(
+            dir.to_str().unwrap(),
+            &defs[0],
+            &defs,
+            "scripts/gen.sh",
+            None,
+            "flowi_sys",
+            &doc_refs,
+        )
+        .expect("generate manual block facade");
+        assert!(!emitted_manual, "#[manual] api block must not emit façade");
+        assert!(!dir.join("manual_handle.rs").exists());
+
+        let emitted_all_manual = RustGen::generate_facade_with_defs(
+            dir.to_str().unwrap(),
+            &defs[1],
+            &defs,
+            "scripts/gen.sh",
+            None,
+            "flowi_sys",
+            &doc_refs,
+        )
+        .expect("generate all-manual facade");
+        assert!(
+            !emitted_all_manual,
+            "api block with all [manual] slots must not emit façade"
+        );
+        assert!(!dir.join("all_manual_handle.rs").exists());
+
+        let emitted_mirror = RustGen::generate_facade_with_defs(
+            dir.to_str().unwrap(),
+            &defs[2],
+            &defs,
+            "scripts/gen.sh",
+            None,
+            "flowi_sys",
+            &doc_refs,
+        )
+        .expect("generate mirror facade");
+        assert!(emitted_mirror);
+        let mirror_rs = std::fs::read_to_string(dir.join("holder.rs")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            mirror_rs.contains("pub a: *mut flowi_sys::Handle,")
+                && mirror_rs.contains("pub b: *mut flowi_sys::OtherHandle,"),
+            "mirror struct must keep raw pointers when RAII façade is suppressed:\n{mirror_rs}"
+        );
+    }
+
+    #[test]
+    fn manual_vtable_scope_begin_suppresses_guard_and_emits_plain_end_in_versioned_vtable() {
+        let def = parse_one(
+            "#[vtable(\"flowi.panel\", version = 1)]\n\
+             api Panel {\n\
+                 [manual] [scope_begin]\n\
+                 begin()\n\
+                 [scope_end]\n\
+                 end()\n\
+                 ping() -> u32\n\
+             }",
+            "panel.def",
+        );
+        let facade = emit_to_temp("manual_vtable_scope_begin", &def, true, "flowi_sys");
+        assert!(
+            !facade.contains("PanelScope") && !facade.contains("impl Drop"),
+            "manual [scope_begin] in vtable must suppress scope guard and Drop:\n{facade}"
+        );
+        assert!(
+            !facade.contains("pub fn begin("),
+            "manual [scope_begin] slot itself stays skipped:\n{facade}"
+        );
+        assert!(
+            facade.contains("pub fn end(&self)"),
+            "paired non-manual [scope_end] falls through as plain method when no guard exists:\n{facade}"
+        );
+        assert!(
+            facade.contains("pub fn ping(&self) -> u32"),
+            "other vtable methods remain:\n{facade}"
+        );
+    }
+
+    #[test]
+    fn manual_vtable_with_reserved_slot_name_emits_raw_field_and_no_facade() {
+        let def = parse_one(
+            "#[manual]\n\
+             #[vtable(\"flowi.svc.v1\")]\n\
+             api Svc {\n\
+                 as_raw() -> u32\n\
+             }",
+            "svc.def",
+        );
+        let raw = emit_to_temp("manual_vtable_raw_field", &def, false, "crate");
+        assert!(
+            raw.contains("pub as_raw: unsafe extern \"C\" fn("),
+            "raw vtable struct must still emit the `as_raw` slot:\n{raw}"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "api_gen_manual_vtable_no_facade_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let emitted = RustGen::generate_facade(
+            dir.to_str().unwrap(),
+            &def,
+            "scripts/gen.sh",
+            None,
+            "flowi_sys",
+            &crate::doc_refs::DocRefs::default(),
+        )
+        .expect("facade");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !emitted,
+            "#[manual] vtable without shared host configs must not emit a façade"
         );
     }
 }

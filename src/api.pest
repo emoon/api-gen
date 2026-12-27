@@ -95,7 +95,10 @@ callbackdef = { ("callback") ~ name ~ ("(") ~ varlist? ~ (")") ~ retexp? }
 // functions (no `self` receiver) bound to hand-written `fl_<domain>_<fn>` bodies.
 // `#[attributes(service)]` marks foundation services whose slot names are already
 // the exported C symbol names and which can opt into the Rust service wrapper.
-apidef    = { (attributes | frame_context_attr | vtable_attr)* ~ ("api") ~ name ~ ("{") ~ apifnlist? ~ ("}") }
+apidef    = { (attributes | frame_context_attr | vtable_attr | manual_attr)* ~ ("api") ~ name ~ ("{") ~ apifnlist? ~ ("}") }
+// `#[manual]` on an `api` block keeps C headers, linker exports, and raw `sys`
+// bindings unchanged while suppressing Rust façade struct/`Drop`/impl emission.
+manual_attr = { ("#[manual]") }
 // `#[frame_context]` / `#[frame_context(open_frame)]` / `#[frame_context(live_context)]`
 // marks a block whose forwarders read or write the global frame context; the Rust façade
 // opens each with the matching configured frame guard.

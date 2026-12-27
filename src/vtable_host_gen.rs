@@ -230,6 +230,51 @@ pub(crate) fn borrowed_structs<'a>(api_def: &'a ApiDef, all_defs: &'a [ApiDef]) 
         .collect()
 }
 
+/// Subset of `vtable_borrowed` reachable (directly or transitively) from generated
+/// façade calls in `facade_apis`. Used to decide whether `to_raw` has a caller.
+pub(crate) fn facade_borrowed_struct_names<'a>(
+    facade_apis: &[&'a Api],
+    vtable_borrowed: &[&'a Struct],
+) -> HashSet<&'a str> {
+    let by_name: HashMap<&'a str, &'a Struct> = vtable_borrowed
+        .iter()
+        .map(|s| (s.name.as_str(), *s))
+        .collect();
+    let mut reachable: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    for api in facade_apis.iter().filter(|a| a.vtable.is_some()) {
+        for func in api
+            .functions
+            .iter()
+            .filter(|f| RustGen::facade_generates(f))
+        {
+            for arg in &func.function_args {
+                if arg.vtype == VariableType::Regular
+                    && !arg.pointer
+                    && !arg.const_pointer
+                    && arg.array.is_none()
+                    && by_name.contains_key(arg.type_name.as_str())
+                {
+                    stack.push(arg.type_name.as_str());
+                }
+            }
+        }
+    }
+    while let Some(name) = stack.pop() {
+        if !reachable.insert(name) {
+            continue;
+        }
+        if let Some(s) = by_name.get(name) {
+            for v in &s.variables {
+                if v.vtype == VariableType::Regular && by_name.contains_key(v.type_name.as_str()) {
+                    stack.push(v.type_name.as_str());
+                }
+            }
+        }
+    }
+    reachable
+}
+
 /// Rejects `#[vtable]` slots that pass a string-bearing struct without a complete
 /// safe borrowed lowering (including through pointers, slices, arrays, or nested
 /// fields), preventing lifetime-free `RawStr` fields from crossing safe Rust.
@@ -449,11 +494,13 @@ fn write_borrowed_default_impl<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_borrowed_struct<W: Write>(
     f: &mut W,
     raw: &str,
     sdef: &Struct,
     borrowed: &HashSet<&str>,
+    allow_dead_to_raw: bool,
     emit_from_raw: bool,
     all_defs: &[ApiDef],
 ) -> io::Result<()> {
@@ -496,6 +543,9 @@ pub(crate) fn write_borrowed_struct<W: Write>(
     }
 
     writeln!(f, "impl {}<'_> {{", sdef.name)?;
+    if allow_dead_to_raw {
+        writeln!(f, "    #[allow(dead_code)]")?;
+    }
     writeln!(f, "    #[inline]")?;
     writeln!(
         f,
@@ -784,8 +834,15 @@ fn generate_api_host<W: Write>(
 
     RustGen::write_comment(f, &api.doc_comments, 0)?;
     writeln!(f, "pub trait {host_trait} {{")?;
+    let mut host_methods: HashSet<String> = HashSet::new();
     for func in &api.functions {
         let method = RustGen::rust_ident(RustGen::facade_method_name(&func.name));
+        assert!(
+            host_methods.insert(method.clone()),
+            "api_gen: vtable api `{}` generates duplicate host method `{}`",
+            api.name,
+            method
+        );
         let pfx = internal_prefix(func);
         let params = host_param_list(raw, func, borrowed, &pfx);
         let trait_params = params.trait_sig;
@@ -1112,7 +1169,7 @@ pub fn generate_with_shared(
         }
     } else {
         for sdef in &b_structs {
-            write_borrowed_struct(&mut body, raw_path, sdef, &b_names, true, all_defs)?;
+            write_borrowed_struct(&mut body, raw_path, sdef, &b_names, false, true, all_defs)?;
         }
     }
     for api in vtables {

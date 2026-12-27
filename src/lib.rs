@@ -264,10 +264,15 @@ pub struct Config {
     /// Script the emitted marshalling and readers name as the way to regenerate.
     /// None keeps the generic wording.
     pub gen_script: Option<String>,
-    /// Emit `#![allow(dead_code)]` atop each generated Rust tree's mod.rs. A sys
-    /// mirror of a full C API wants it; a consumer whose defs are 1:1 with its Rust
-    /// surface leaves it off so an orphaned binding is a warning.
+    /// Emit `#![allow(dead_code)]` atop generated raw, service-wrapper, and
+    /// vtable-host `mod.rs` files (and `facade_dir/mod.rs` when
+    /// `facade_allow_dead_code` is `None`). A sys mirror of a full C API wants it;
+    /// a consumer whose defs are 1:1 with its Rust surface leaves it off so an
+    /// orphaned binding is a warning.
     pub rust_allow_dead_code: bool,
+    /// Override `#![allow(dead_code)]` for `facade_dir/mod.rs` independently of
+    /// `rust_allow_dead_code`. `None` falls back to `rust_allow_dead_code`.
+    pub facade_allow_dead_code: Option<bool>,
     /// When non-empty, only emit raw Rust modules (`rust_dir` and its `mod.rs`) whose
     /// base filename is listed here. C headers, exports, and type resolution are unaffected.
     pub rust_only: Vec<String>,
@@ -625,7 +630,8 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
         RustGen::generate_facade_mod_file(
             utf8(facade)?,
             &facade_modules,
-            cfg.rust_allow_dead_code,
+            cfg.facade_allow_dead_code
+                .unwrap_or(cfg.rust_allow_dead_code),
             gen_script(cfg),
         )
         .map_err(io("writing façade mod.rs into", facade))?;
@@ -838,6 +844,7 @@ mod tests {
             test_arena: None,
             gen_script: None,
             rust_allow_dead_code: false,
+            facade_allow_dead_code: None,
             rust_only: Vec::new(),
             rust_exclude: Vec::new(),
         })
@@ -1217,5 +1224,219 @@ mod tests {
         assert!(!excl_mod.contains("alpha") && excl_mod.contains("pub mod beta;"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn facade_allow_dead_code_splits_from_rust_allow_dead_code() {
+        let root =
+            std::env::temp_dir().join(format!("api_gen_facade_dead_code_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let api_dir = root.join("api");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(api_dir.join("widget.def"), "api Widget { ping() -> u32 }").unwrap();
+
+        // Some(false) omits allow(dead_code) in facade_dir while rust_allow_dead_code: true
+        // keeps it in rust_dir.
+        let rust_split = root.join("rust_split");
+        let facade_split = root.join("facade_split");
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir: api_dir.clone(),
+            rust_dir: Some(rust_split.clone()),
+            facade_dir: Some(facade_split.clone()),
+            rust_allow_dead_code: true,
+            facade_allow_dead_code: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let rust_mod = std::fs::read_to_string(rust_split.join("mod.rs")).unwrap();
+        let facade_mod = std::fs::read_to_string(facade_split.join("mod.rs")).unwrap();
+        assert!(rust_mod.contains("#![allow(dead_code)]"));
+        assert!(!facade_mod.contains("#![allow(dead_code)]"));
+
+        // None preserves fallback to rust_allow_dead_code.
+        let facade_inherit = root.join("facade_inherit");
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir: api_dir.clone(),
+            facade_dir: Some(facade_inherit.clone()),
+            rust_allow_dead_code: true,
+            facade_allow_dead_code: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let inherit_mod = std::fs::read_to_string(facade_inherit.join("mod.rs")).unwrap();
+        assert!(inherit_mod.contains("#![allow(dead_code)]"));
+
+        // Some(true) enables it in facade_dir even when rust_allow_dead_code is false.
+        let facade_explicit_true = root.join("facade_true");
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir,
+            facade_dir: Some(facade_explicit_true.clone()),
+            rust_allow_dead_code: false,
+            facade_allow_dead_code: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        let true_mod = std::fs::read_to_string(facade_explicit_true.join("mod.rs")).unwrap();
+        assert!(true_mod.contains("#![allow(dead_code)]"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_api_block_keeps_c_header_exports_and_sys_bindings() {
+        let root =
+            std::env::temp_dir().join(format!("api_gen_manual_api_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let api_dir = root.join("api");
+        let rust_dir = root.join("sys");
+        let facade_dir = root.join("facade");
+        let c_dir = root.join("include");
+        let export_dir = root.join("exports");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(
+            api_dir.join("manual_only.def"),
+            "#[manual]\n\
+             api ManualOnly {\n\
+                 ping() -> u32\n\
+             }",
+        )
+        .unwrap();
+        std::fs::write(
+            api_dir.join("all_manual_slots.def"),
+            "struct Opaque {}\n\
+             api AllManualSlots {\n\
+                 [manual]\n\
+                 create() -> *Opaque\n\
+                 [manual] [drop]\n\
+                 destroy(h: *Opaque)\n\
+             }",
+        )
+        .unwrap();
+
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir,
+            rust_dir: Some(rust_dir.clone()),
+            facade_dir: Some(facade_dir.clone()),
+            c_include_root: Some(c_dir.clone()),
+            export_dir: Some(export_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Facades suppressed.
+        assert!(!facade_dir.join("manual_only.rs").exists());
+        assert!(!facade_dir.join("all_manual_slots.rs").exists());
+        let facade_mod = std::fs::read_to_string(facade_dir.join("mod.rs")).unwrap();
+        assert!(!facade_mod.contains("manual_only"));
+        assert!(!facade_mod.contains("all_manual_slots"));
+
+        // C headers, linker exports, and raw sys bindings unchanged.
+        let c_manual = std::fs::read_to_string(c_dir.join("ui/manual_only.h")).unwrap();
+        assert!(c_manual.contains("fl_manual_only_ping"));
+        let c_all = std::fs::read_to_string(c_dir.join("ui/all_manual_slots.h")).unwrap();
+        assert!(c_all.contains("fl_all_manual_slots_create"));
+        assert!(c_all.contains("fl_all_manual_slots_destroy"));
+
+        let exports = std::fs::read_to_string(export_dir.join("flowi.version")).unwrap();
+        assert!(exports.contains("fl_manual_only_ping;"));
+        assert!(exports.contains("fl_all_manual_slots_create;"));
+        assert!(exports.contains("fl_all_manual_slots_destroy;"));
+
+        let sys_manual = std::fs::read_to_string(rust_dir.join("manual_only.rs")).unwrap();
+        assert!(sys_manual.contains("pub fn fl_manual_only_ping()"));
+        let sys_all = std::fs::read_to_string(rust_dir.join("all_manual_slots.rs")).unwrap();
+        assert!(sys_all.contains("pub fn fl_all_manual_slots_create()"));
+        assert!(sys_all.contains("pub fn fl_all_manual_slots_destroy("));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_vtable_preserves_shared_borrowed_configs_for_host_adapter() {
+        let root = std::env::temp_dir().join(format!(
+            "api_gen_manual_vtable_shared_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let api_dir = root.join("api");
+        let facade_dir = root.join("facade");
+        let host_dir = root.join("host");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(
+            api_dir.join("widgets.def"),
+            "struct Cfg { label: String }\n\
+             #[manual]\n\
+             #[vtable(\"flowi.widgets.v1\")]\n\
+             api Widgets {\n\
+                 show(cfg: Cfg)\n\
+             }",
+        )
+        .unwrap();
+
+        generate(&Config {
+            naming: crate::naming::FL,
+            api_dir,
+            facade_dir: Some(facade_dir.clone()),
+            vtable_host_dir: Some(host_dir.clone()),
+            vtable_host_shared_path: Some("crate::service_api".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let facade_mod = std::fs::read_to_string(facade_dir.join("mod.rs")).unwrap();
+        assert!(
+            facade_mod.contains("pub mod widgets;"),
+            "facade mod.rs must keep module for shared borrowed configs:\n{facade_mod}"
+        );
+        let facade_rs = std::fs::read_to_string(facade_dir.join("widgets.rs")).unwrap();
+        assert!(
+            facade_rs.contains("pub struct Cfg<'a>")
+                && facade_rs.contains("pub(crate) unsafe fn from_raw"),
+            "shared borrowed config must remain emitted:\n{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("#[allow(dead_code)]\n    #[inline]\n    pub(crate) fn to_raw("),
+            "suppressed vtable shared config must keep to_raw for manual callers with targeted dead_code allow:\n{facade_rs}"
+        );
+        assert!(
+            !facade_rs.contains("pub struct Widgets"),
+            "#[manual] vtable wrapper itself must stay suppressed:\n{facade_rs}"
+        );
+        let host_rs = std::fs::read_to_string(host_dir.join("widgets.rs")).unwrap();
+        assert!(
+            host_rs.contains("pub use crate::service_api::widgets::{Cfg};"),
+            "host adapter re-export must match emitted façade module:\n{host_rs}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[should_panic(expected = "generates duplicate host method `ping`")]
+    fn vtable_host_dir_rejects_duplicate_normalized_host_method_names_on_manual_vtable() {
+        let root = std::env::temp_dir().join(format!(
+            "api_gen_manual_vtable_dup_host_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let api_dir = root.join("api");
+        let host_dir = root.join("host");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::write(
+            api_dir.join("svc.def"),
+            "#[manual]\n#[vtable(\"svc.v1\")]\napi Svc { ping() ping_impl() }",
+        )
+        .unwrap();
+
+        let _ = generate(&Config {
+            naming: crate::naming::FL,
+            api_dir,
+            vtable_host_dir: Some(host_dir),
+            ..Default::default()
+        });
     }
 }
