@@ -17,6 +17,62 @@ use std::fs::File;
 use std::io;
 use std::io::{BufWriter, Write};
 
+/// Configured façade frame-guard function paths, keyed by [`FrameGuardKind`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FrameGuardPaths<'a> {
+    pub(crate) default: Option<&'a str>,
+    pub(crate) open_frame: Option<&'a str>,
+    pub(crate) live_context: Option<&'a str>,
+}
+
+impl<'a> FrameGuardPaths<'a> {
+    fn resolve(
+        self,
+        kind: FrameGuardKind,
+        block: &'a str,
+        slot: &str,
+    ) -> Result<Option<FrameGuard<'a>>, crate::Error> {
+        let (opt_path, kind_name, cfg_field) = match kind {
+            FrameGuardKind::Default => {
+                return Ok(self.default.map(|path| FrameGuard { path, block }));
+            }
+            FrameGuardKind::OpenFrame => (self.open_frame, "open_frame", "facade_open_frame_guard"),
+            FrameGuardKind::LiveContext => (
+                self.live_context,
+                "live_context",
+                "facade_live_context_guard",
+            ),
+        };
+        opt_path
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(|path| Some(FrameGuard { path, block }))
+            .ok_or_else(|| {
+                crate::Error::Config(format!(
+                    "façade `{block}::{slot}` requests `{kind_name}` guard, but \
+                     Config::{cfg_field} is not configured"
+                ))
+            })
+    }
+}
+
+enum FacadeEmitError {
+    Io(io::Error),
+    Config(crate::Error),
+}
+
+impl From<io::Error> for FacadeEmitError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<crate::Error> for FacadeEmitError {
+    fn from(e: crate::Error) -> Self {
+        Self::Config(e)
+    }
+}
+
 /// The frame-thread check a `#[frame_context]` block's forwarders open with: the Rust path
 /// of the guard function and the block whose forwarders carry it.
 struct FrameGuard<'a> {
@@ -3531,7 +3587,7 @@ impl RustGen {
         frame_guard: Option<&str>,
         raw: &str,
         doc_refs: &crate::doc_refs::DocRefs,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, crate::Error> {
         Self::generate_facade_with_defs(
             fl_ui_gen_dir,
             api_def,
@@ -3552,13 +3608,16 @@ impl RustGen {
         frame_guard: Option<&str>,
         raw: &str,
         doc_refs: &crate::doc_refs::DocRefs,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, crate::Error> {
         Self::generate_facade_with_shared(
             fl_ui_gen_dir,
             api_def,
             all_defs,
             script,
-            frame_guard,
+            FrameGuardPaths {
+                default: frame_guard,
+                ..Default::default()
+            },
             raw,
             false,
             doc_refs,
@@ -3571,11 +3630,42 @@ impl RustGen {
         api_def: &ApiDef,
         all_defs: &[ApiDef],
         script: &str,
-        frame_guard: Option<&str>,
+        frame_guards: FrameGuardPaths<'_>,
         raw: &str,
         emit_vtable_from_raw: bool,
         doc_refs: &crate::doc_refs::DocRefs,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, crate::Error> {
+        Self::emit_facade_with_shared(
+            fl_ui_gen_dir,
+            api_def,
+            all_defs,
+            script,
+            frame_guards,
+            raw,
+            emit_vtable_from_raw,
+            doc_refs,
+        )
+        .map_err(|err| match err {
+            FacadeEmitError::Config(e) => e,
+            FacadeEmitError::Io(source) => crate::Error::Io {
+                doing: format!("writing the façade for {} into", api_def.base_filename),
+                path: std::path::PathBuf::from(fl_ui_gen_dir),
+                source,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_facade_with_shared(
+        fl_ui_gen_dir: &str,
+        api_def: &ApiDef,
+        all_defs: &[ApiDef],
+        script: &str,
+        frame_guards: FrameGuardPaths<'_>,
+        raw: &str,
+        emit_vtable_from_raw: bool,
+        doc_refs: &crate::doc_refs::DocRefs,
+    ) -> Result<bool, FacadeEmitError> {
         // A `#[attributes(service)]` block has no direct-link façade: the
         // external-consumer wrapper pass owns that surface.
         let mirrors: Vec<&Struct> = api_def.structs.iter().filter(|s| s.is_mirror()).collect();
@@ -3653,11 +3743,37 @@ impl RustGen {
                 )?;
                 continue;
             }
+            let drop_fn = Self::api_drop_fn(api);
+            if drop_fn.is_some() {
+                assert!(
+                    api.frame_context.is_none()
+                        && !api.functions.iter().any(|func| func.frame_guard.is_some()),
+                    "api_gen: façade `{}`: #[frame_context] and [frame] are not supported on a block with a [drop] slot",
+                    api.name
+                );
+            }
+            // Slot-level `[frame(...)]` overrides the block-level `#[frame_context(...)]`.
+            let slot_guard = |func: &Function| -> Result<Option<FrameGuard<'_>>, crate::Error> {
+                match func.frame_guard.or(api.frame_context) {
+                    Some(kind) => frame_guards.resolve(kind, &api.name, &func.name),
+                    None => Ok(None),
+                }
+            };
             let transfer_pairs = Self::validate_transfer_api(api)
                 .unwrap_or_else(|diag| panic!("api_gen: façade `{}`: {}", api.name, diag));
             let mut seen_owned = std::collections::HashSet::new();
             for (_, ret, free_fn) in transfer_pairs {
                 if seen_owned.insert(ret.type_name.clone()) {
+                    // Legacy bare `#[frame_context]` / `[frame]` never guarded transfer
+                    // destructors; only the qualified kinds (`open_frame` / `live_context`)
+                    // emit a guard in `impl Drop`.
+                    let free_guard = match free_fn.frame_guard.or(api.frame_context) {
+                        Some(kind @ (FrameGuardKind::OpenFrame | FrameGuardKind::LiveContext)) => {
+                            frame_guards.resolve(kind, &api.name, &free_fn.name)?
+                        }
+                        _ => None,
+                    };
+                    let free_method = Self::facade_method_name(&free_fn.name);
                     let mut owned = String::new();
                     Self::write_owned_newtype(
                         &mut owned,
@@ -3670,27 +3786,12 @@ impl RustGen {
                             LooseSymbolSurface::DirectLink(raw),
                             &free_fn.function_args[0],
                         ),
+                        free_guard.as_ref().map(|g| (g, free_method)),
                     );
                     write!(f, "{}", owned)?;
                 }
             }
-            let guard = frame_guard.map(|path| FrameGuard {
-                path,
-                block: &api.name,
-            });
-            // The block's guard applies to every slot of a `#[frame_context]` block and
-            // to the `[frame]` slots of any other.
-            let slot_guard = |func: &Function| {
-                guard
-                    .as_ref()
-                    .filter(|_| api.is_frame_context || func.is_frame)
-            };
-            if let Some(drop_fn) = Self::api_drop_fn(api) {
-                assert!(
-                    !api.is_frame_context && !api.functions.iter().any(|func| func.is_frame),
-                    "api_gen: façade `{}`: #[frame_context] and [frame] are not supported on a block with a [drop] slot",
-                    api.name
-                );
+            if let Some(drop_fn) = drop_fn {
                 Self::generate_raii_facade(f, raw, api, drop_fn)?;
                 continue;
             }
@@ -3702,7 +3803,8 @@ impl RustGen {
             // guard-returning method instead of a bare void forwarder.
             let scope = Self::api_scope_begin_fn(api).zip(Self::api_scope_end_fn(api));
             if let Some((begin_fn, end_fn)) = scope {
-                Self::generate_scope_guard(f, raw, api, begin_fn, end_fn, slot_guard(end_fn))?;
+                let end_guard = slot_guard(end_fn)?;
+                Self::generate_scope_guard(f, raw, api, begin_fn, end_fn, end_guard.as_ref())?;
             }
 
             Self::write_comment(f, &api.doc_comments, 0)?;
@@ -3716,17 +3818,19 @@ impl RustGen {
                 }
                 first = false;
                 if scope.is_some() && func.is_scope_begin {
+                    let begin_guard = slot_guard(func)?;
                     Self::generate_scope_begin_fn(
                         f,
                         raw,
                         func,
                         &Self::scope_guard_name(api),
-                        slot_guard(func),
+                        begin_guard.as_ref(),
                     )?;
                 } else if scope.is_some() && func.is_scope_end {
                     Self::generate_scope_end_fn(f, func, &Self::scope_guard_name(api))?;
                 } else {
-                    Self::generate_facade_fn(f, raw, func, slot_guard(func))?;
+                    let func_guard = slot_guard(func)?;
+                    Self::generate_facade_fn(f, raw, func, func_guard.as_ref())?;
                 }
             }
             writeln!(f, "}}")?;
@@ -4408,6 +4512,7 @@ impl RustGen {
     /// with as_ptr/into_raw and a Drop that forwards to the paired destroy
     /// symbol. free_ptr_ty is the destroy slot's pointer-param type; Drop casts to
     /// it so a `*const`/`*mut` mismatch is a no-op cast, not a compile error.
+    #[allow(clippy::too_many_arguments)]
     fn write_owned_newtype(
         out: &mut String,
         surface: LooseSymbolSurface<'_>,
@@ -4416,6 +4521,7 @@ impl RustGen {
         ret: &Variable,
         free_slot: &str,
         free_ptr_ty: &str,
+        frame_guard: Option<(&FrameGuard<'_>, &str)>,
     ) {
         let newtype = Self::owned_newtype_name(&ret.type_name);
         let pointee = Self::loose_symbol_base_type(surface, ret);
@@ -4457,6 +4563,12 @@ impl RustGen {
         };
         out.push_str(&format!("impl Drop for {} {{\n", newtype));
         out.push_str("    fn drop(&mut self) {\n");
+        if let Some((guard, method)) = frame_guard {
+            out.push_str(&format!(
+                "        let _frame = {}(\"{}::{}\");\n",
+                guard.path, guard.block, method
+            ));
+        }
         // Through the same slot_call every forwarding method uses: spelling it
         // unqualified here would not resolve in a module that forwards through a raw
         // bindings tree and so declares nothing itself.
@@ -4574,6 +4686,7 @@ impl RustGen {
                     ret,
                     &free_fn.c_name,
                     &free_ptr_ty,
+                    None,
                 );
             }
         }
@@ -4915,26 +5028,15 @@ pub(crate) mod tests {
     }
 
     fn emit_gadget(dir_tag: &str, defs: &str, path: Option<&str>) -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "api_gen_{dir_tag}_{}_{}",
-            std::process::id(),
-            std::thread::current()
-                .name()
-                .unwrap_or("t")
-                .replace("::", "_")
-        ));
-        std::fs::create_dir_all(&dir).expect("mk dir");
-        let def = parse_one(defs, "gadget.def");
-        RustGen::generate_facade(
-            dir.to_str().unwrap(),
-            &def,
-            "scripts/gen.sh",
-            path,
-            "flowi_sys",
-            &crate::doc_refs::DocRefs::default(),
+        emit_gadget_guards(
+            dir_tag,
+            defs,
+            FrameGuardPaths {
+                default: path,
+                ..Default::default()
+            },
         )
-        .expect("facade");
-        std::fs::read_to_string(dir.join("gadget.rs")).expect("read facade")
+        .expect("facade")
     }
 
     /// `[frame]` guards exactly its own slot in a block that is not `#[frame_context]`.
@@ -5013,10 +5115,289 @@ pub(crate) mod tests {
             "#[attributes(thread_safe)] #[frame_context]",
         ] {
             let def = parse_one(&format!("{attrs} api Gadget {{ poke() }}"), "gadget.def");
-            assert!(def.apis[0].is_frame_context, "{attrs}");
+            assert_eq!(
+                def.apis[0].frame_context,
+                Some(FrameGuardKind::Default),
+                "{attrs}"
+            );
         }
         let plain = parse_one("api Gadget { poke() }", "gadget.def");
-        assert!(!plain.apis[0].is_frame_context);
+        assert_eq!(plain.apis[0].frame_context, None);
+    }
+
+    fn emit_gadget_guards(
+        dir_tag: &str,
+        defs: &str,
+        guards: FrameGuardPaths<'_>,
+    ) -> Result<String, crate::Error> {
+        let dir = std::env::temp_dir().join(format!(
+            "api_gen_{dir_tag}_{}_{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace("::", "_")
+        ));
+        std::fs::create_dir_all(&dir).expect("mk dir");
+        let def = parse_one(defs, "gadget.def");
+        let result = RustGen::generate_facade_with_shared(
+            dir.to_str().unwrap(),
+            &def,
+            std::slice::from_ref(&def),
+            "scripts/gen.sh",
+            guards,
+            "flowi_sys",
+            false,
+            &crate::doc_refs::DocRefs::default(),
+        )
+        .map(|_| std::fs::read_to_string(dir.join("gadget.rs")).expect("read facade"));
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn frame_guard_kinds_emit_configured_guards_and_slot_overrides() {
+        let guards = FrameGuardPaths {
+            default: Some("crate::guard::default_guard"),
+            open_frame: Some("crate::guard::open_frame_guard"),
+            live_context: Some("crate::guard::live_context_guard"),
+        };
+
+        let out = emit_gadget_guards(
+            "frame_kinds",
+            "struct Owned { x: u32 }\n\
+             #[frame_context(open_frame)] api Gadget {\n\
+                 show(label: String)\n\
+                 [frame(live_context)] query(x: u32) -> u32\n\
+                 [frame] legacy(x: u32)\n\
+                 [transfer(free = destroy)] make() -> *Owned\n\
+                 [frame(live_context)] destroy(ptr: *Owned)\n\
+                 [scope_begin] begin(id: u32)\n\
+                 [frame(live_context)] [scope_end] end()\n\
+             }\n\
+             api Plain {\n\
+                 unmarked(x: u32)\n\
+                 [frame(open_frame)] draw(x: u32)\n\
+                 [frame(live_context)] inspect(x: u32)\n\
+             }",
+            guards,
+        )
+        .expect("facade with configured guards");
+
+        assert!(
+            out.contains("let _frame = crate::guard::open_frame_guard(\"Gadget::show\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::live_context_guard(\"Gadget::query\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::default_guard(\"Gadget::legacy\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::open_frame_guard(\"Gadget::make\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::live_context_guard(\"Gadget::destroy\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::open_frame_guard(\"Gadget::begin\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::live_context_guard(\"Gadget::end\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::open_frame_guard(\"Plain::draw\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let _frame = crate::guard::live_context_guard(\"Plain::inspect\");"),
+            "{out}"
+        );
+        assert!(!out.contains("Plain::unmarked"), "{out}");
+        assert_eq!(out.matches("let _frame").count(), 9, "{out}");
+
+        // Guard still follows argument conversions (`AsRef::as_ref`) and precedes `unsafe`.
+        let show_body = out
+            .split("pub fn show(")
+            .nth(1)
+            .expect("show")
+            .split("\n    }\n")
+            .next()
+            .unwrap();
+        let conv = show_body.find("label.as_ref()").expect("as_ref");
+        let guard_pos = show_body.find("let _frame").expect("guard");
+        let call = show_body.find("unsafe").expect("unsafe");
+        assert!(conv < guard_pos && guard_pos < call, "{show_body}");
+
+        // Legacy bare `#[frame_context]` keeps transfer destructors unguarded.
+        let legacy_transfer = emit_gadget_guards(
+            "frame_legacy_transfer",
+            "struct Owned { x: u32 }\n\
+             #[frame_context] api Legacy {\n\
+                 [transfer(free = destroy)] make() -> *Owned\n\
+                 destroy(ptr: *Owned)\n\
+             }",
+            guards,
+        )
+        .expect("legacy transfer facade");
+        assert!(
+            legacy_transfer.contains("let _frame = crate::guard::default_guard(\"Legacy::make\");"),
+            "{legacy_transfer}"
+        );
+        assert!(
+            !legacy_transfer.contains("Legacy::destroy"),
+            "legacy bare #[frame_context] must not guard transfer Drop:\n{legacy_transfer}"
+        );
+    }
+
+    #[test]
+    fn frame_guard_missing_config_returns_error() {
+        let default_only = FrameGuardPaths {
+            default: Some("crate::guard::default_guard"),
+            open_frame: None,
+            live_context: None,
+        };
+
+        for (tag, def, expected_kind, expected_field) in [
+            (
+                "missing_block_open",
+                "#[frame_context(open_frame)] api Gadget { poke() }",
+                "open_frame",
+                "facade_open_frame_guard",
+            ),
+            (
+                "missing_block_live",
+                "#[frame_context(live_context)] api Gadget { poke() }",
+                "live_context",
+                "facade_live_context_guard",
+            ),
+            (
+                "missing_slot_open",
+                "api Gadget { [frame(open_frame)] poke() }",
+                "open_frame",
+                "facade_open_frame_guard",
+            ),
+            (
+                "missing_slot_live",
+                "#[frame_context] api Gadget { [frame(live_context)] poke() }",
+                "live_context",
+                "facade_live_context_guard",
+            ),
+            (
+                "missing_scope_end_live",
+                "api Gadget { [scope_begin] begin() [frame(live_context)] [scope_end] end() }",
+                "live_context",
+                "facade_live_context_guard",
+            ),
+            (
+                "missing_transfer_free_live",
+                "struct Owned { x: u32 }\n\
+                 api Gadget {\n\
+                     [transfer(free = destroy)] make() -> *Owned\n\
+                     [frame(live_context)] destroy(ptr: *Owned)\n\
+                 }",
+                "live_context",
+                "facade_live_context_guard",
+            ),
+            (
+                "missing_dual_scope_slot_open",
+                "api Gadget {\n\
+                     [scope_end] finish()\n\
+                     [scope_begin] [scope_end] [frame(open_frame)] start()\n\
+                 }",
+                "open_frame",
+                "facade_open_frame_guard",
+            ),
+        ] {
+            let err = emit_gadget_guards(tag, def, default_only)
+                .expect_err("unconfigured guard kind must fail");
+            assert!(
+                matches!(err, crate::Error::Config(ref msg) if msg.contains(expected_kind) && msg.contains(expected_field)),
+                "{tag}: unexpected error {err}"
+            );
+        }
+
+        // Blank/whitespace-only guard paths are rejected the same as None.
+        let blank_paths = FrameGuardPaths {
+            default: None,
+            open_frame: Some("   "),
+            live_context: Some(""),
+        };
+        for (tag, def, expected_kind) in [
+            (
+                "blank_open",
+                "#[frame_context(open_frame)] api Gadget { poke() }",
+                "open_frame",
+            ),
+            (
+                "blank_live",
+                "#[frame_context(live_context)] api Gadget { poke() }",
+                "live_context",
+            ),
+        ] {
+            let err =
+                emit_gadget_guards(tag, def, blank_paths).expect_err("blank guard path must fail");
+            assert!(
+                matches!(err, crate::Error::Config(ref msg) if msg.contains(expected_kind)),
+                "{tag}: unexpected error {err}"
+            );
+        }
+
+        // End-to-end through `crate::generate(&Config { ... })`.
+        let root = std::env::temp_dir().join(format!(
+            "api_gen_guard_cfg_e2e_{}_{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace("::", "_")
+        ));
+        let api_dir = root.join("api");
+        let facade_dir = root.join("facade");
+        std::fs::create_dir_all(&api_dir).expect("api dir");
+        std::fs::write(
+            api_dir.join("gadget.def"),
+            "#[frame_context(open_frame)] api Gadget {\n\
+                 draw()\n\
+                 [frame(live_context)] query() -> u32\n\
+             }",
+        )
+        .expect("write def");
+
+        let err = crate::generate(&crate::Config {
+            naming: crate::naming::FL,
+            api_dir: api_dir.clone(),
+            facade_dir: Some(facade_dir.clone()),
+            facade_open_frame_guard: Some("crate::g::open".to_owned()),
+            ..Default::default()
+        })
+        .expect_err("missing live_context guard must fail generate()");
+        assert!(
+            matches!(err, crate::Error::Config(ref msg) if msg.contains("live_context")),
+            "unexpected error: {err}"
+        );
+
+        crate::generate(&crate::Config {
+            naming: crate::naming::FL,
+            api_dir,
+            facade_dir: Some(facade_dir.clone()),
+            facade_open_frame_guard: Some("crate::g::open".to_owned()),
+            facade_live_context_guard: Some("crate::g::live".to_owned()),
+            ..Default::default()
+        })
+        .expect("generate succeeds once both guards are configured");
+
+        let emitted = std::fs::read_to_string(facade_dir.join("gadget.rs")).expect("read facade");
+        assert!(emitted.contains("crate::g::open(\"Gadget::draw\")"));
+        assert!(emitted.contains("crate::g::live(\"Gadget::query\")"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A `[retained]` slot's façade copies its `*const T` arg into wrapper-owned static
@@ -7044,6 +7425,14 @@ pub(crate) mod tests {
         assert!(
             out.contains("pub fn peek(&mut self, key: u64) -> Option<u32>"),
             "{out}"
+        );
+        assert!(
+            out.contains("pub struct OwnedWidget {"),
+            "RAII block must emit its transfer newtype:\n{out}"
+        );
+        assert!(
+            out.contains("impl Drop for OwnedWidget {"),
+            "RAII block must emit its transfer destructor:\n{out}"
         );
         assert!(
             out.contains("pub fn make(&mut self) -> OwnedWidget"),

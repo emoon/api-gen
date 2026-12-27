@@ -239,6 +239,20 @@ pub enum FunctionType {
     Manual,
 }
 
+/// Which frame-thread guard a `#[frame_context(...)]` block or `[frame(...)]` slot
+/// requests on its generated Rust façade forwarders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameGuardKind {
+    /// Bare `#[frame_context]` / `[frame]`: uses `Config::facade_frame_guard`.
+    Default,
+    /// `#[frame_context(open_frame)]` / `[frame(open_frame)]`: uses
+    /// `Config::facade_open_frame_guard`.
+    OpenFrame,
+    /// `#[frame_context(live_context)]` / `[frame(live_context)]`: uses
+    /// `Config::facade_live_context_guard`.
+    LiveContext,
+}
+
 #[derive(Debug, Clone)]
 pub struct Function {
     pub doc_comments: Vec<String>,
@@ -314,9 +328,9 @@ pub struct Function {
     /// any thread. When a whole service is thread-safe the wrapper gains
     /// unsafe impl Send + Sync. C / sys output is unaffected.
     pub is_thread_safe: bool,
-    /// `[frame]`: this slot's façade forwarder opens with the frame guard even when its
-    /// block is not `#[frame_context]`.
-    pub is_frame: bool,
+    /// `[frame]` / `[frame(open_frame)]` / `[frame(live_context)]`: overrides the block's
+    /// `#[frame_context(...)]` guard kind for this slot's façade forwarder.
+    pub frame_guard: Option<FrameGuardKind>,
     /// `[since(k)]`: LightWave-style additive vtable version that introduced this slot
     /// (`1 <= k <= version`). Validated monotonically non-decreasing across a versioned
     /// `#[vtable(..., version = N)]` block.
@@ -379,7 +393,7 @@ impl Default for Function {
             transfer_free: None,
             is_status: false,
             is_thread_safe: false,
-            is_frame: false,
+            frame_guard: None,
             since: None,
             projection: None,
             projected_out_args: Vec::new(),
@@ -429,10 +443,11 @@ pub struct Api {
     /// => the wrapper is !Send + !Sync unless every generated slot is individually
     /// `[thread_safe]`.
     pub is_thread_safe: bool,
-    /// `#[frame_context]`: every façade forwarder in this block reaches the global C UI
-    /// context, so each opens with the configured frame guard
-    /// (`Config::facade_frame_guard`). false => the forwarders are unchecked.
-    pub is_frame_context: bool,
+    /// `#[frame_context]` / `#[frame_context(open_frame)]` / `#[frame_context(live_context)]`:
+    /// every façade forwarder in this block opens with the matching configured frame guard
+    /// unless a slot overrides it with `[frame(...)]`. None => forwarders are unchecked
+    /// unless individually marked `[frame(...)]`.
+    pub frame_context: Option<FrameGuardKind>,
     /// `#[vtable("<service.id>"[, prefix = "<macro_prefix>"][, version = N])]`: emit a
     /// service function-pointer struct (`void* ctx` + fn ptrs), C call macros, and a safe
     /// Rust wrapper instead of exported direct-link symbols.
@@ -718,6 +733,15 @@ impl ApiParser {
         pair.into_inner()
             .find(|e| e.as_rule() == rule)
             .map(|e| e.as_str().to_owned())
+    }
+
+    fn parse_frame_guard_kind(entry: Pair<Rule>) -> FrameGuardKind {
+        match Self::first_child_str(entry, Rule::frame_guard_kind).as_deref() {
+            None => FrameGuardKind::Default,
+            Some("open_frame") => FrameGuardKind::OpenFrame,
+            Some("live_context") => FrameGuardKind::LiveContext,
+            Some(other) => unreachable!("unexpected frame guard kind `{other}`"),
+        }
     }
 
     /// One entry per mechanical offender that never legitimately appears in a `.def`
@@ -1268,7 +1292,17 @@ impl ApiParser {
                     api.is_service = attrs.iter().any(|a| a == "service");
                     api.is_thread_safe = attrs.iter().any(|a| a == "thread_safe");
                 }
-                Rule::frame_context_attr => api.is_frame_context = true,
+                Rule::frame_context_attr => {
+                    let kind = Self::parse_frame_guard_kind(entry);
+                    if let Some(prev) = api.frame_context {
+                        assert_eq!(
+                            prev, kind,
+                            "{}: conflicting #[frame_context] on api block",
+                            def_file
+                        );
+                    }
+                    api.frame_context = Some(kind);
+                }
                 Rule::vtable_attr => {
                     assert!(
                         api.vtable.is_none(),
@@ -1569,7 +1603,13 @@ impl ApiParser {
                 }
                 Rule::status_typ => function.is_status = true,
                 Rule::thread_safe_typ => function.is_thread_safe = true,
-                Rule::frame_typ => function.is_frame = true,
+                Rule::frame_typ => {
+                    let kind = Self::parse_frame_guard_kind(entry);
+                    if let Some(prev) = function.frame_guard {
+                        assert_eq!(prev, kind, "api_gen: conflicting `[frame]` on slot");
+                    }
+                    function.frame_guard = Some(kind);
+                }
                 Rule::rename_typ => {
                     function.rename = Self::first_child_str(entry, Rule::name);
                 }
@@ -2834,7 +2874,7 @@ impl ApiParser {
                     );
                 }
                 assert!(
-                    !api.is_frame_context,
+                    api.frame_context.is_none(),
                     "{}: vtable api `{}` does not support #[frame_context]",
                     def.filename, api.name
                 );
@@ -2911,7 +2951,7 @@ impl ApiParser {
                         func.name
                     );
                     assert!(
-                        !func.is_frame,
+                        func.frame_guard.is_none(),
                         "{}: vtable api `{}` slot `{}` does not support [frame]",
                         def.filename, api.name, func.name
                     );
@@ -5746,5 +5786,122 @@ mod tests {
             "ui.def",
         );
         assert!(def.apis[0].functions[0].is_scope_begin);
+    }
+
+    #[test]
+    fn frame_guard_kinds_parse_on_blocks_and_slots() {
+        let def = resolved(
+            "#[frame_context] api DefaultBlock { a() [frame(open_frame)] b() [frame(live_context)] c() }\n\
+             #[frame_context(open_frame)] api OpenBlock { a() [frame(live_context)] b() [frame] c() }\n\
+             #[frame_context(live_context)] api LiveBlock { a() [frame(open_frame)] b() }\n\
+             api PlainBlock { a() [frame] b() [frame(open_frame)] c() [frame(live_context)] d() }",
+            "guards.def",
+        );
+
+        assert_eq!(def.apis[0].frame_context, Some(FrameGuardKind::Default));
+        assert_eq!(def.apis[0].functions[0].frame_guard, None);
+        assert_eq!(
+            def.apis[0].functions[1].frame_guard,
+            Some(FrameGuardKind::OpenFrame)
+        );
+        assert_eq!(
+            def.apis[0].functions[2].frame_guard,
+            Some(FrameGuardKind::LiveContext)
+        );
+
+        assert_eq!(def.apis[1].frame_context, Some(FrameGuardKind::OpenFrame));
+        assert_eq!(def.apis[1].functions[0].frame_guard, None);
+        assert_eq!(
+            def.apis[1].functions[1].frame_guard,
+            Some(FrameGuardKind::LiveContext)
+        );
+        assert_eq!(
+            def.apis[1].functions[2].frame_guard,
+            Some(FrameGuardKind::Default)
+        );
+
+        assert_eq!(def.apis[2].frame_context, Some(FrameGuardKind::LiveContext));
+        assert_eq!(
+            def.apis[2].functions[1].frame_guard,
+            Some(FrameGuardKind::OpenFrame)
+        );
+
+        assert_eq!(def.apis[3].frame_context, None);
+        assert_eq!(def.apis[3].functions[0].frame_guard, None);
+        assert_eq!(
+            def.apis[3].functions[1].frame_guard,
+            Some(FrameGuardKind::Default)
+        );
+        assert_eq!(
+            def.apis[3].functions[2].frame_guard,
+            Some(FrameGuardKind::OpenFrame)
+        );
+        assert_eq!(
+            def.apis[3].functions[3].frame_guard,
+            Some(FrameGuardKind::LiveContext)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support #[frame_context]")]
+    fn vtable_rejects_qualified_frame_context() {
+        resolved(
+            "#[frame_context(open_frame)]\n#[vtable(\"flowi.ui.v1\")]\napi UiV1 { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not support [frame]")]
+    fn vtable_rejects_qualified_frame_slot() {
+        resolved(
+            "#[vtable(\"flowi.ui.v1\")]\napi UiV1 { [frame(live_context)] ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "frame_guard_kind")]
+    fn frame_context_rejects_unknown_guard_kind() {
+        resolved("#[frame_context(bogus)] api Bad { ping() }", "bad.def");
+    }
+
+    #[test]
+    #[should_panic(expected = "frame_guard_kind")]
+    fn frame_slot_rejects_unknown_guard_kind() {
+        resolved("api Bad { [frame(bogus)] ping() }", "bad.def");
+    }
+
+    #[test]
+    fn repeated_identical_frame_markers_are_idempotent() {
+        let def = resolved(
+            "#[frame_context] #[frame_context] api Repeated {\n\
+                 [frame] [frame] ping()\n\
+             }",
+            "ok.def",
+        );
+        assert_eq!(def.apis[0].frame_context, Some(FrameGuardKind::Default));
+        assert_eq!(
+            def.apis[0].functions[0].frame_guard,
+            Some(FrameGuardKind::Default)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting #[frame_context]")]
+    fn frame_context_rejects_conflicting_attr() {
+        resolved(
+            "#[frame_context(open_frame)] #[frame_context(live_context)] api Bad { ping() }",
+            "bad.def",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting `[frame]`")]
+    fn frame_slot_rejects_conflicting_attr() {
+        resolved(
+            "api Bad { [frame(open_frame)] [frame(live_context)] ping() }",
+            "bad.def",
+        );
     }
 }

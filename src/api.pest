@@ -96,9 +96,11 @@ callbackdef = { ("callback") ~ name ~ ("(") ~ varlist? ~ (")") ~ retexp? }
 // `#[attributes(service)]` marks foundation services whose slot names are already
 // the exported C symbol names and which can opt into the Rust service wrapper.
 apidef    = { (attributes | frame_context_attr | vtable_attr)* ~ ("api") ~ name ~ ("{") ~ apifnlist? ~ ("}") }
-// `#[frame_context]` marks a block whose forwarders read or write the global frame
-// context; the Rust façade opens each with the configured frame guard.
-frame_context_attr = { ("#[frame_context]") }
+// `#[frame_context]` / `#[frame_context(open_frame)]` / `#[frame_context(live_context)]`
+// marks a block whose forwarders read or write the global frame context; the Rust façade
+// opens each with the matching configured frame guard.
+frame_guard_kind   = { "open_frame" | "live_context" }
+frame_context_attr = { ("#[frame_context") ~ (("(") ~ frame_guard_kind ~ (")"))? ~ ("]") }
 // `#[vtable("<service.id>")]`, optionally with `prefix = "<macro_prefix>"` and/or
 // `version = <N>` (LightWave-style additive versioning, N >= 1):
 // emits a LightWave-style service function-pointer table (with leading `void* ctx`),
@@ -234,10 +236,10 @@ status_typ   = { ("[status]") }
 // `[thread_safe]` (service-consume wrapper) — the slot is safe to call from any
 // thread. A whole service marked thread-safe (block attribute) or every generated
 // slot marked emits `unsafe impl Send + Sync` on the wrapper. C / sys unaffected.
-// `[frame]` — the Rust façade forwarder for this slot opens with the configured frame guard,
-// like every slot of a `#[frame_context]` block; it marks the frame-bound slots of an
-// otherwise unmarked block.
-frame_typ     = { ("[frame]") }
+// `[frame]` / `[frame(open_frame)]` / `[frame(live_context)]` — the Rust façade forwarder
+// for this slot opens with the matching configured frame guard, overriding any block-level
+// `#[frame_context(...)]` default.
+frame_typ     = { ("[frame") ~ (("(") ~ frame_guard_kind ~ (")"))? ~ ("]") }
 thread_safe_typ = { ("[thread_safe]") }
 slice_typ     = { ("[slice(") ~ vtype ~ (")]") }
 array_typ     = { ("[array(") ~ vtype ~ (",") ~ name_or_num ~ (")]") }

@@ -166,6 +166,14 @@ pub struct Config {
     /// `let _frame = <path>("<Block>::<fn>");`. It takes the entry-point name and returns a
     /// guard held across the C call. None emits no check even in a `#[frame_context]` block.
     pub facade_frame_guard: Option<String>,
+    /// Rust path of the guard function for `#[frame_context(open_frame)]` blocks and
+    /// `[frame(open_frame)]` slots, emitted as `let _frame = <path>("<Block>::<fn>");`.
+    /// Required whenever any generated façade slot requests `open_frame`.
+    pub facade_open_frame_guard: Option<String>,
+    /// Rust path of the guard function for `#[frame_context(live_context)]` blocks and
+    /// `[frame(live_context)]` slots, emitted as `let _frame = <path>("<Block>::<fn>");`.
+    /// Required whenever any generated façade slot requests `live_context`.
+    pub facade_live_context_guard: Option<String>,
     /// Output dir for the generated service-consume wrapper crate: one
     /// `<def>.rs` module per `#[attributes(service)]` def plus a mod.rs index.
     /// None skips wrapper generation.
@@ -553,15 +561,15 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
                 api_def,
                 &api_defs,
                 gen_script(cfg),
-                cfg.facade_frame_guard.as_deref(),
+                rust_gen::FrameGuardPaths {
+                    default: cfg.facade_frame_guard.as_deref(),
+                    open_frame: cfg.facade_open_frame_guard.as_deref(),
+                    live_context: cfg.facade_live_context_guard.as_deref(),
+                },
                 cfg.facade_raw_path.as_deref().unwrap_or("flowi_sys"),
                 cfg.vtable_host_shared_path.is_some(),
                 &doc_refs,
-            )
-            .map_err(io(
-                &format!("writing the façade for {} into", api_def.base_filename),
-                facade,
-            ))? {
+            )? {
                 facade_modules.push(api_def.base_filename.clone());
             }
         }
@@ -800,6 +808,8 @@ mod tests {
             vtable_service_trait: None,
             enforce_comment_policy: false,
             facade_frame_guard: None,
+            facade_open_frame_guard: None,
+            facade_live_context_guard: None,
             service_wrapper_dir: Some(wrapper_dir.clone()),
             service_wrapper_raw_path: None,
             c_include_prefix: None,
