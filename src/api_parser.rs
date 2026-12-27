@@ -188,9 +188,14 @@ pub struct ViewSpec {
 pub struct MirrorRef {
     /// Façade module the twin is emitted into - the defining def's base filename.
     pub module: String,
-    /// Whether the twin carries a borrow parameter (it has a &str or `Option<&T>`
-    /// field), so a referring signature spells it `Name<'_>`.
+    /// Whether the twin carries a borrow parameter (it has a &str, `Option<&T>`,
+    /// or `Option<&mut Facade>` field, directly or transitively), so a referring
+    /// signature spells it `Name<'_>`.
     pub lifetime: bool,
+    /// Whether the twin contains an `Option<&mut Facade>` RAII handle field,
+    /// directly or transitively (so it omits `Copy`/`Clone` and cannot cross a
+    /// `[retained]` slot).
+    pub has_mut_handle: bool,
 }
 
 impl Default for Variable {
@@ -669,6 +674,9 @@ pub struct ApiDef {
     /// A type one of them defines is named by its IDL name like any other, and
     /// api_gen emits no body for it - the mod `#include` supplies the definition.
     pub mods: Vec<String>,
+    /// True when loaded from `reference_dirs` (type-graph only; not emitted into
+    /// this run's façade output).
+    pub is_reference: bool,
     /// `#[views(<host module path>)]`: the host module this def's types pair with
     /// by convention (`<DefPrefix><Name>` -> `<path>::<Name>View`).
     pub views: Option<String>,
@@ -2542,7 +2550,12 @@ impl ApiParser {
             }
         }
 
-        let mirrors = Self::resolve_mirrors(&mirror_defs);
+        let raii_handles = if mirror_defs.is_empty() {
+            HashMap::new()
+        } else {
+            crate::rust_gen::RustGen::raii_handle_facades(api_defs)
+        };
+        let mirrors = Self::resolve_mirrors(&mirror_defs, &raii_handles);
 
         for api_def in api_defs.iter_mut() {
             let local_enums: HashSet<String> =
@@ -3173,29 +3186,39 @@ impl ApiParser {
     }
 
     /// Whether a mirrored struct's field lowers to a borrow on its own (&str for
-    /// a string, `Option<&T>` for an optional pointer). A nested mirrored field
-    /// borrows only transitively, which [`resolve_mirrors`] resolves.
-    fn mirror_field_borrows(var: &Variable) -> bool {
-        var.vtype == VariableType::Str || var.const_pointer
+    /// a string, `Option<&T>` for an optional pointer, or `Option<&mut Facade>` for
+    /// a mutable pointer to an opaque RAII handle). A nested mirrored field borrows
+    /// only transitively, which [`resolve_mirrors`] resolves.
+    fn mirror_field_borrows(var: &Variable, raii_handles: &HashMap<&str, (&str, &str)>) -> bool {
+        var.vtype == VariableType::Str
+            || var.const_pointer
+            || crate::rust_gen::RustGen::mirror_field_mut_handle(var, raii_handles).is_some()
     }
 
     /// Resolve every `#[attributes(Mirror)]` struct into the [`MirrorRef`] a referring
-    /// value needs: the façade module its twin is emitted into, and whether that twin
-    /// carries a lifetime.
+    /// value needs: the façade module its twin is emitted into, whether that twin
+    /// carries a lifetime, and whether it contains a mutable RAII handle borrow.
     ///
-    /// The lifetime is transitive - a config borrows through a nested mirrored config
-    /// that borrows - so this takes a fixpoint over the whole set rather than a
-    /// per-struct scan. The iteration is monotone over a finite set, so it terminates.
-    fn resolve_mirrors(mirror_defs: &[(&Struct, &str)]) -> HashMap<String, MirrorRef> {
+    /// Both flags are transitive through by-value nested mirrored configs, so this
+    /// takes a monotone fixpoint over the finite set of mirrors.
+    fn resolve_mirrors(
+        mirror_defs: &[(&Struct, &str)],
+        raii_handles: &HashMap<&str, (&str, &str)>,
+    ) -> HashMap<String, MirrorRef> {
         Self::reject_mirror_cycles(mirror_defs);
 
-        let mut borrows: HashMap<&str, bool> = mirror_defs
+        let mut flags: HashMap<&str, (bool, bool)> = mirror_defs
             .iter()
             .map(|(sdef, _)| {
-                (
-                    sdef.name.as_str(),
-                    sdef.variables.iter().any(Self::mirror_field_borrows),
-                )
+                let mut_handle = sdef.variables.iter().any(|var| {
+                    crate::rust_gen::RustGen::mirror_field_mut_handle(var, raii_handles).is_some()
+                });
+                let borrows = mut_handle
+                    || sdef
+                        .variables
+                        .iter()
+                        .any(|var| Self::mirror_field_borrows(var, raii_handles));
+                (sdef.name.as_str(), (borrows, mut_handle))
             })
             .collect();
 
@@ -3203,19 +3226,20 @@ impl ApiParser {
         while changed {
             changed = false;
             for (sdef, _) in mirror_defs {
-                if borrows[sdef.name.as_str()] {
+                let (mut borrows, mut mut_handle) = flags[sdef.name.as_str()];
+                if borrows && mut_handle {
                     continue;
                 }
-                let nested_borrows = sdef.variables.iter().any(|var| {
-                    !var.pointer
-                        && !var.const_pointer
-                        && borrows
-                            .get(var.type_name.as_str())
-                            .copied()
-                            .unwrap_or(false)
-                });
-                if nested_borrows {
-                    borrows.insert(sdef.name.as_str(), true);
+                for var in &sdef.variables {
+                    if !var.pointer && !var.const_pointer {
+                        if let Some(&(nb, nm)) = flags.get(var.type_name.as_str()) {
+                            borrows |= nb;
+                            mut_handle |= nm;
+                        }
+                    }
+                }
+                if (borrows, mut_handle) != flags[sdef.name.as_str()] {
+                    flags.insert(sdef.name.as_str(), (borrows, mut_handle));
                     changed = true;
                 }
             }
@@ -3224,11 +3248,13 @@ impl ApiParser {
         mirror_defs
             .iter()
             .map(|(sdef, module)| {
+                let (lifetime, has_mut_handle) = flags[sdef.name.as_str()];
                 (
                     sdef.name.to_owned(),
                     MirrorRef {
                         module: (*module).to_owned(),
-                        lifetime: borrows[sdef.name.as_str()],
+                        lifetime,
+                        has_mut_handle,
                     },
                 )
             })
@@ -3355,8 +3381,10 @@ impl ApiParser {
             }
             if var.pointer {
                 // An `#[attributes(Opaque)]` pointee is the exception: it generates as
-                // an uninhabited enum, so there is no safe &mut to spell the field
-                // with. The twin passes the raw pointer through and defaults it to null.
+                // an uninhabited enum, so there is no safe &mut to the raw pointee. If a
+                // unique emitted RAII façade owns it, the twin lowers it to
+                // `Option<&'a mut Facade>`; otherwise it passes the raw pointer through
+                // and defaults it to null.
                 if !opaque_structs.contains(&var.type_name) {
                     reject(
                         &var.name,
@@ -3457,9 +3485,11 @@ impl Struct {
     /// A mirrored config struct (`#[attributes(Mirror)]`): besides the raw
     /// `#[repr(C)]` ABI mirror in flowi_sys, api_gen emits a safe twin in the
     /// ergonomic flowi crate - &str where the ABI struct carries an FlString,
-    /// `Option<&T>` where it carries an optional pointer - and every generated
-    /// façade slot taking this struct takes the safe twin instead, lowering it at
-    /// the call. C-side emission is unaffected.
+    /// `Option<&T>` where it carries an optional const pointer, and
+    /// `Option<&mut Facade>` where it carries a mutable pointer to a uniquely
+    /// owned emitted RAII opaque handle - and every generated façade slot taking
+    /// this struct takes the safe twin instead, lowering it at the call. C-side
+    /// emission is unaffected.
     pub fn is_mirror(&self) -> bool {
         self.has_attribute("Mirror")
     }
@@ -4268,6 +4298,7 @@ mod tests {
             Some(MirrorRef {
                 module: "widget_config".to_owned(),
                 lifetime: true,
+                has_mut_handle: false,
             }),
             "a mirrored config arg records its twin's module, and the string field gives it a borrow"
         );
@@ -4322,6 +4353,7 @@ mod tests {
             Some(MirrorRef {
                 module: "widget_config".to_owned(),
                 lifetime: true,
+                has_mut_handle: false,
             }),
             "the nested field records the twin's module, and the twin borrows"
         );

@@ -13,6 +13,7 @@ use crate::naming::Naming;
 use crate::pairing::PairedModel;
 use crate::read_gen;
 use heck::{ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::io::{BufWriter, Write};
@@ -301,6 +302,13 @@ impl RustGen {
         // ABI struct.
         if surface.is_direct_link() && !arg.pointer && !arg.const_pointer {
             if let Some(mirror) = &arg.mirror {
+                if func.is_retained && mirror.has_mut_handle {
+                    return Err(format!(
+                        "slot `{}`: `[retained]` cannot take mirrored config `{}` containing a \
+                         mutable RAII handle borrow; C must not retain borrowed handle pointers",
+                        func.name, arg.type_name
+                    ));
+                }
                 return Ok((
                     Some(format!(
                         "{}: {}",
@@ -1957,14 +1965,24 @@ impl RustGen {
     /// The safe twin's spelling of one mirrored field, over the shapes the parser's
     /// validate_mirror_struct admits: a scalar string becomes a plain &'a str, an
     /// optional const pointer an `Option<&'a T>`, a nested mirrored config its own
-    /// twin, a mutable pointer to an opaque type the raw pointer, and everything else
+    /// twin, a mutable pointer to an opaque RAII handle an `Option<&'a mut Facade>`,
+    /// a mutable pointer to any other opaque type the raw pointer, and everything else
     /// passes through as the ABI type.
-    fn mirror_field_type(raw: &str, var: &Variable) -> String {
+    fn mirror_field_type(
+        raw: &str,
+        var: &Variable,
+        current_module: &str,
+        raii_handles: &HashMap<&str, (&str, &str)>,
+    ) -> String {
         if var.vtype == VariableType::Str {
             return "&'a str".to_owned();
         }
         if let Some(nested) = Self::mirror_field_nested(var) {
             return Self::mirror_path(&var.type_name, nested, "'a");
+        }
+        if let Some((facade_mod, facade)) = Self::mirror_field_mut_handle(var, raii_handles) {
+            let path = Self::mirror_handle_path(current_module, facade_mod, facade);
+            return format!("Option<&'a mut {}>", path);
         }
         let base = Self::facade_base_type(raw, var);
         if var.const_pointer {
@@ -1974,6 +1992,80 @@ impl RustGen {
         } else {
             base
         }
+    }
+
+    /// Spell an RAII façade type from inside `current_module`: bare `<Facade>`
+    /// when it lives in the same generated module, else `super::<mod>::<Facade>`.
+    fn mirror_handle_path(current_module: &str, facade_module: &str, facade_name: &str) -> String {
+        if facade_module == current_module {
+            facade_name.to_owned()
+        } else {
+            format!("super::{}::{}", facade_module, facade_name)
+        }
+    }
+
+    /// If `var` is a mutable pointer to an opaque handle owned by a unique RAII
+    /// façade, return that façade's `(module, name)`.
+    pub(crate) fn mirror_field_mut_handle<'a>(
+        var: &Variable,
+        raii_handles: &HashMap<&str, (&'a str, &'a str)>,
+    ) -> Option<(&'a str, &'a str)> {
+        if var.vtype == VariableType::Str || !var.pointer || var.const_pointer {
+            return None;
+        }
+        raii_handles.get(var.type_name.as_str()).copied()
+    }
+
+    /// Map each opaque handle type owned by a unique non-service, non-vtable RAII
+    /// `[drop]` façade block emitted in this run (excluding `reference_dirs` defs)
+    /// to `(module, facade_name)`. Ambiguous handles claimed by multiple distinct
+    /// emitted façades are omitted.
+    pub(crate) fn raii_handle_facades(all_defs: &[ApiDef]) -> HashMap<&str, (&str, &str)> {
+        let opaque_structs: HashSet<&str> = all_defs
+            .iter()
+            .flat_map(|def| &def.structs)
+            .filter(|s| s.is_opaque())
+            .map(|s| s.name.as_str())
+            .collect();
+
+        let mut handles: HashMap<&str, Option<(&str, &str)>> = HashMap::new();
+        for def in all_defs {
+            if def.is_reference {
+                continue;
+            }
+            for api in &def.apis {
+                if api.is_service || api.vtable.is_some() {
+                    continue;
+                }
+                let Some(drop_fn) = Self::api_drop_fn(api) else {
+                    continue;
+                };
+                let Some(handle_arg) = Self::raii_handle_arg(drop_fn) else {
+                    continue;
+                };
+                if handle_arg.const_pointer
+                    || handle_arg.array.is_some()
+                    || handle_arg.type_name == "void"
+                    || !opaque_structs.contains(handle_arg.type_name.as_str())
+                {
+                    continue;
+                }
+                let owner = (def.base_filename.as_str(), api.name.as_str());
+                handles
+                    .entry(handle_arg.type_name.as_str())
+                    .and_modify(|existing| {
+                        if *existing != Some(owner) {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(Some(owner));
+            }
+        }
+
+        handles
+            .into_iter()
+            .filter_map(|(ty, owner)| owner.map(|o| (ty, o)))
+            .collect()
     }
 
     /// The twin of a by-value field that is itself a mirrored config, or None for
@@ -1991,7 +2083,7 @@ impl RustGen {
     /// pass-through field is read out of the zeroed ABI struct the emitter binds as
     /// zero, which is how a field of any scalar shape gets its zero without the
     /// generator needing a per-type literal.
-    fn mirror_field_default(var: &Variable) -> String {
+    fn mirror_field_default(var: &Variable, raii_handles: &HashMap<&str, (&str, &str)>) -> String {
         if let Some(literal) = Self::mirror_declared_default(var) {
             literal
         } else if var.vtype == VariableType::Str {
@@ -2000,7 +2092,7 @@ impl RustGen {
             // The nested twin's own Default, so the whole tree still reproduces
             // (FlConfig){0}.
             "Default::default()".to_owned()
-        } else if var.const_pointer {
+        } else if Self::mirror_field_mut_handle(var, raii_handles).is_some() || var.const_pointer {
             "None".to_owned()
         } else if var.pointer {
             "core::ptr::null_mut()".to_owned()
@@ -2036,13 +2128,19 @@ impl RustGen {
 
     /// Lower one mirrored field back to its ABI spelling inside to_sys. A string is
     /// copied into the per-frame arena; an optional reference becomes a pointer or
-    /// null; everything else is Copy and passes through.
-    fn mirror_field_to_sys(raw: &str, var: &Variable) -> String {
+    /// null; everything else passes through.
+    fn mirror_field_to_sys(
+        raw: &str,
+        var: &Variable,
+        raii_handles: &HashMap<&str, (&str, &str)>,
+    ) -> String {
         let name = Self::rust_ident(&var.name);
         if var.vtype == VariableType::Str {
             Self::arena_str_expr(raw, &format!("self.{}", name))
         } else if Self::mirror_field_nested(var).is_some() {
             format!("self.{}.to_sys()", name)
+        } else if Self::mirror_field_mut_handle(var, raii_handles).is_some() {
+            format!("self.{}.map_or(core::ptr::null_mut(), |v| v.handle)", name)
         } else if var.const_pointer {
             format!(
                 "self.{}.map_or(core::ptr::null(), |v| v as *const {})",
@@ -2063,20 +2161,35 @@ impl RustGen {
     /// of the current frame and no longer. A mirrored string field must therefore be
     /// one C either reads during the call or keeps no longer than the frame; a field a
     /// C consumer stores across frames needs a longer-lived allocation and must not be
-    /// mirrored this way.
-    fn generate_mirror_struct<W: Write>(f: &mut W, raw: &str, sdef: &Struct) -> io::Result<()> {
+    /// mirrored this way. Any borrowed pointer or `Option<&mut Facade>` handle field
+    /// is strictly call-scoped and non-owning: C may use it only during the call and
+    /// must never retain or free it.
+    fn generate_mirror_struct<W: Write>(
+        f: &mut W,
+        raw: &str,
+        sdef: &Struct,
+        current_module: &str,
+        raii_handles: &HashMap<&str, (&str, &str)>,
+    ) -> io::Result<()> {
         // Borrowing is transitive through a nested twin: a config whose only string
         // lives in the WidgetConfig it embeds still carries the borrow. The parser
         // resolved that when it annotated the field, so read it back off the field.
         let lifetime = if sdef.variables.iter().any(|v| {
             v.vtype == VariableType::Str
                 || v.const_pointer
+                || Self::mirror_field_mut_handle(v, raii_handles).is_some()
                 || Self::mirror_field_nested(v).is_some_and(|m| m.lifetime)
         }) {
             "<'a>"
         } else {
             ""
         };
+        // A mutable borrow (`Option<&'a mut Facade>`) is neither Copy nor Clone,
+        // directly or transitively through a nested twin.
+        let is_non_copy = sdef.variables.iter().any(|v| {
+            Self::mirror_field_mut_handle(v, raii_handles).is_some()
+                || Self::mirror_field_nested(v).is_some_and(|m| m.has_mut_handle)
+        });
         // The elided form the impl blocks use; Default and to_sys never name the
         // borrow, so '_ keeps them free of an unused parameter.
         let elided = if lifetime.is_empty() { "" } else { "<'_>" };
@@ -2085,12 +2198,20 @@ impl RustGen {
         writeln!(f, "///")?;
         writeln!(
             f,
-            "/// The safe twin of [`{raw}::{}`]: each FlString field is a plain &str and each optional",
+            "/// The safe twin of [`{raw}::{}`]: each FlString field is a plain &str, each optional",
             sdef.name
         )?;
         writeln!(
             f,
-            "/// pointer an `Option<&T>`, so the whole config is constructible from safe code with no"
+            "/// const pointer an `Option<&T>`, and each mutable pointer to a uniquely owned RAII"
+        )?;
+        writeln!(
+            f,
+            "/// handle an `Option<&mut Facade>` (call-scoped and non-owning: C may use it only"
+        )?;
+        writeln!(
+            f,
+            "/// during the call and must never retain or free it), so the whole config is constructible from safe code with no"
         )?;
         writeln!(
             f,
@@ -2107,7 +2228,9 @@ impl RustGen {
         // Debug is deliberately absent: a pointer field's pointee is an ABI mirror
         // that need not derive it, so requiring it would make the twin's derive set
         // depend on an unrelated type's.
-        writeln!(f, "#[derive(Copy, Clone)]")?;
+        if !is_non_copy {
+            writeln!(f, "#[derive(Copy, Clone)]")?;
+        }
         writeln!(f, "pub struct {}{} {{", sdef.name, lifetime)?;
         for var in &sdef.variables {
             Self::write_comment(f, &var.doc_comments, 4)?;
@@ -2115,7 +2238,7 @@ impl RustGen {
                 f,
                 "    pub {}: {},",
                 Self::rust_ident(&var.name),
-                Self::mirror_field_type(raw, var)
+                Self::mirror_field_type(raw, var, current_module, raii_handles)
             )?;
         }
         writeln!(f, "}}")?;
@@ -2127,7 +2250,7 @@ impl RustGen {
         let needs_zero = sdef
             .variables
             .iter()
-            .any(|var| Self::mirror_field_default(var).starts_with("zero."));
+            .any(|var| Self::mirror_field_default(var, raii_handles).starts_with("zero."));
 
         writeln!(f, "impl Default for {}{} {{", sdef.name, elided)?;
         writeln!(f, "    #[inline]")?;
@@ -2168,7 +2291,7 @@ impl RustGen {
                 f,
                 "            {}: {},",
                 Self::rust_ident(&var.name),
-                Self::mirror_field_default(var)
+                Self::mirror_field_default(var, raii_handles)
             )?;
         }
         writeln!(f, "        }}")?;
@@ -2183,7 +2306,11 @@ impl RustGen {
         )?;
         writeln!(
             f,
-            "    /// The result borrows that arena, so it is valid for the rest of the current frame - pass it"
+            "    /// String fields borrow that arena for the rest of the current frame; borrowed pointer"
+        )?;
+        writeln!(
+            f,
+            "    /// and handle fields are valid only for the borrow's call scope - pass the result"
         )?;
         writeln!(f, "    /// straight to the call, never store it.")?;
         writeln!(f, "    #[inline]")?;
@@ -2222,7 +2349,7 @@ impl RustGen {
                 "            {}{}: {},",
                 indent,
                 Self::rust_ident(&var.name),
-                Self::mirror_field_to_sys(raw, var)
+                Self::mirror_field_to_sys(raw, var, raii_handles)
             )?;
         }
         writeln!(f, "        {}}}", indent)?;
@@ -3689,8 +3816,11 @@ impl RustGen {
 
         // The safe config twins first: a slot in this same def may take one, and a
         // def can consist of nothing else (the shared widget config).
-        for sdef in mirrors {
-            Self::generate_mirror_struct(f, raw, sdef)?;
+        if !mirrors.is_empty() {
+            let raii_handles = Self::raii_handle_facades(all_defs);
+            for sdef in mirrors {
+                Self::generate_mirror_struct(f, raw, sdef, &api_def.base_filename, &raii_handles)?;
+            }
         }
 
         let has_vtable = api_def.apis.iter().any(|a| a.vtable.is_some());
@@ -8696,7 +8826,14 @@ pub(crate) mod tests {
             .iter()
             .find(|s| s.is_mirror())
             .expect("the Mirror struct parses");
-        RustGen::generate_mirror_struct(&mut mirror_buf, "flowi_sys", sdef).expect("mirror");
+        RustGen::generate_mirror_struct(
+            &mut mirror_buf,
+            "flowi_sys",
+            sdef,
+            "widget_config",
+            &HashMap::new(),
+        )
+        .expect("mirror");
         let mirror = String::from_utf8(mirror_buf).unwrap();
 
         assert!(
@@ -8812,7 +8949,14 @@ pub(crate) mod tests {
 
         let mut buf = Vec::new();
         for sdef in def.structs.iter().filter(|s| s.is_mirror()) {
-            RustGen::generate_mirror_struct(&mut buf, "flowi_sys", sdef).expect("mirror");
+            RustGen::generate_mirror_struct(
+                &mut buf,
+                "flowi_sys",
+                sdef,
+                "widget_config",
+                &HashMap::new(),
+            )
+            .expect("mirror");
         }
         let mirror = String::from_utf8(buf).unwrap();
 
@@ -8909,7 +9053,14 @@ pub(crate) mod tests {
                 .find(|s| s.is_mirror() && s.name == name)
                 .expect("mirror");
             let mut buf = Vec::new();
-            RustGen::generate_mirror_struct(&mut buf, "flowi_sys", sdef).expect("mirror");
+            RustGen::generate_mirror_struct(
+                &mut buf,
+                "flowi_sys",
+                sdef,
+                "widget_config",
+                &HashMap::new(),
+            )
+            .expect("mirror");
             let mirror = String::from_utf8(buf).unwrap();
             let (_, body) = mirror.split_once("fn to_sys").expect("to_sys");
             body.to_owned()
@@ -8926,7 +9077,14 @@ pub(crate) mod tests {
 
         let mut buf = Vec::new();
         for sdef in def.structs.iter().filter(|s| s.is_mirror()) {
-            RustGen::generate_mirror_struct(&mut buf, "flowi_sys", sdef).expect("mirror");
+            RustGen::generate_mirror_struct(
+                &mut buf,
+                "flowi_sys",
+                sdef,
+                "widget_config",
+                &HashMap::new(),
+            )
+            .expect("mirror");
         }
         let mirror = String::from_utf8(buf).unwrap();
         let mut buf = Vec::new();
@@ -8980,7 +9138,14 @@ pub(crate) mod tests {
         );
         let mut buf = Vec::new();
         let sdef = def.structs.iter().find(|s| s.is_mirror()).expect("mirror");
-        RustGen::generate_mirror_struct(&mut buf, "flowi_sys", sdef).expect("mirror");
+        RustGen::generate_mirror_struct(
+            &mut buf,
+            "flowi_sys",
+            sdef,
+            "widget_config",
+            &HashMap::new(),
+        )
+        .expect("mirror");
         let mirror = String::from_utf8(buf).unwrap();
         assert!(mirror.contains("show: true,"), "bool default: {mirror}");
         assert!(
@@ -9007,7 +9172,14 @@ pub(crate) mod tests {
 
         let mut buf = Vec::new();
         let sdef = def.structs.iter().find(|s| s.is_mirror()).expect("mirror");
-        RustGen::generate_mirror_struct(&mut buf, "flowi_sys", sdef).expect("mirror");
+        RustGen::generate_mirror_struct(
+            &mut buf,
+            "flowi_sys",
+            sdef,
+            "widget_config",
+            &HashMap::new(),
+        )
+        .expect("mirror");
         let mirror = String::from_utf8(buf).unwrap();
 
         assert!(
@@ -9031,6 +9203,460 @@ pub(crate) mod tests {
         assert!(
             facade.contains("pub fn open(config: crate::generated::plain_config::PlainConfig)"),
             "the referring signature omits the borrow too: {facade}"
+        );
+    }
+
+    #[test]
+    fn mirror_lowers_same_module_mut_raii_handle_to_option_mut_facade() {
+        let def = parse_one(
+            "#[attributes(Opaque)]\n\
+             struct TextInputState {}\n\
+             api TextInput {\n\
+                 [drop] destroy(state: *TextInputState)\n\
+             }\n\
+             #[attributes(Mirror)]\n\
+             struct SearchConfig {\n\
+                 placeholder: String,\n\
+                 search_state: *TextInputState,\n\
+             }\n\
+             api Search {\n\
+                 open(config: SearchConfig)\n\
+             }",
+            "search.def",
+        );
+
+        let defs = std::slice::from_ref(&def);
+        let raii_handles = RustGen::raii_handle_facades(defs);
+        let sdef = def.structs.iter().find(|s| s.is_mirror()).expect("mirror");
+
+        let mut mirror_buf = Vec::new();
+        RustGen::generate_mirror_struct(
+            &mut mirror_buf,
+            "flowi_sys",
+            sdef,
+            &def.base_filename,
+            &raii_handles,
+        )
+        .expect("mirror");
+        let mirror = String::from_utf8(mirror_buf).unwrap();
+
+        assert!(
+            !mirror.contains("#[derive(Copy, Clone)]"),
+            "non-Copy mutable borrow must omit Copy/Clone: {mirror}"
+        );
+        assert!(
+            mirror.contains("pub struct SearchConfig<'a> {"),
+            "mirror carries lifetime: {mirror}"
+        );
+        assert!(
+            mirror.contains("pub search_state: Option<&'a mut TextInput>,"),
+            "same-module handle uses bare façade name: {mirror}"
+        );
+        assert!(
+            mirror.contains("search_state: None,"),
+            "Default initializes handle field to None: {mirror}"
+        );
+        assert!(
+            mirror.contains(
+                "search_state: self.search_state.map_or(core::ptr::null_mut(), |v| v.handle),"
+            ),
+            "to_sys lowers Option<&mut Facade> to null_mut or v.handle: {mirror}"
+        );
+
+        let ti_api = def.apis.iter().find(|a| a.name == "TextInput").unwrap();
+        let drop_fn = RustGen::api_drop_fn(ti_api).unwrap();
+        let mut raii_buf = Vec::new();
+        RustGen::generate_raii_facade(&mut raii_buf, "flowi_sys", ti_api, drop_fn).unwrap();
+        let raii = String::from_utf8(raii_buf).unwrap();
+
+        let search_api = def.apis.iter().find(|a| a.name == "Search").unwrap();
+        let mut facade_buf = Vec::new();
+        RustGen::generate_facade_fn(&mut facade_buf, "flowi_sys", &search_api.functions[0], None)
+            .unwrap();
+        let facade = String::from_utf8(facade_buf).unwrap();
+
+        let Some(rustc) = find_rustc() else {
+            eprintln!("same-module mut handle mirror compile test skipped: no rustc on PATH");
+            return;
+        };
+        let src = format!(
+            "#![deny(unused_unsafe)]\n\
+             pub mod flowi_sys {{\n\
+                 pub enum TextInputState {{}}\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct RawStr {{ pub data: *const core::ffi::c_char, pub packed: u64 }}\n\
+                 #[repr(C)] pub struct SearchConfig {{ pub placeholder: RawStr, pub search_state: *mut TextInputState }}\n\
+                 extern \"C\" {{\n\
+                     pub fn fl_frame_str(ptr: *const core::ffi::c_char, len: usize) -> RawStr;\n\
+                     pub fn fl_text_input_destroy(state: *mut TextInputState);\n\
+                     pub fn fl_search_open(config: SearchConfig);\n\
+                 }}\n\
+             }}\n\
+             pub mod generated {{\n\
+                 pub mod search {{\n\
+                     use crate::flowi_sys;\n\
+                     {raii}\n\
+                     {mirror}\n\
+                     pub struct Search;\n\
+                     impl Search {{\n{facade}}}\n\
+                 }}\n\
+             }}\n\
+             pub fn _use(input: &mut generated::search::TextInput) {{\n\
+                 generated::search::Search::open(generated::search::SearchConfig {{\n\
+                     placeholder: \"Find\",\n\
+                     search_state: Some(input),\n\
+                 }});\n\
+                 generated::search::Search::open(generated::search::SearchConfig::default());\n\
+             }}\n",
+            raii = raii,
+            mirror = mirror,
+            facade = facade,
+        );
+        assert!(
+            rustc_compiles(rustc, "same_mod_mut_handle_mirror", &src),
+            "same-module mut handle mirror + façade must compile cleanly"
+        );
+    }
+
+    #[test]
+    fn mirror_lowers_cross_module_mut_raii_handle_and_preserves_other_mirrors() {
+        let mut text_input_def = ApiDef::default();
+        ApiParser::parse_string(
+            "#[attributes(Opaque)]\n\
+             struct TextInputState {}\n\
+             api TextInput {\n\
+                 [drop] destroy(state: *TextInputState)\n\
+             }",
+            "text_input.def",
+            &mut text_input_def,
+        );
+
+        let mut widget_def = ApiDef::default();
+        ApiParser::parse_string(
+            "#[attributes(Opaque)]\n\
+             struct RawOpaque {}\n\
+             #[attributes(Mirror)]\n\
+             struct DropdownConfig {\n\
+                 cancel_label: String,\n\
+                 search_state: *TextInputState,\n\
+             }\n\
+             #[attributes(Mirror)]\n\
+             struct HandleOnlyConfig {\n\
+                 search_state: *TextInputState,\n\
+             }\n\
+             #[attributes(Mirror)]\n\
+             struct OuterConfig {\n\
+                 inner: HandleOnlyConfig,\n\
+             }\n\
+             #[attributes(Mirror)]\n\
+             struct RawOpaqueConfig {\n\
+                 raw: *RawOpaque,\n\
+             }\n\
+             api Dropdown {\n\
+                 new_impl(label: String, config: DropdownConfig)\n\
+             }\n\
+             api HandleOnly {\n\
+                 open(config: HandleOnlyConfig)\n\
+             }\n\
+             api Outer {\n\
+                 open(config: OuterConfig)\n\
+             }",
+            "widget_config.def",
+            &mut widget_def,
+        );
+
+        let mut defs = vec![text_input_def, widget_def];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+
+        let raii_handles = RustGen::raii_handle_facades(&defs);
+        let emit_mirror = |name: &str| {
+            let sdef = defs[1]
+                .structs
+                .iter()
+                .find(|s| s.is_mirror() && s.name == name)
+                .unwrap();
+            let mut buf = Vec::new();
+            RustGen::generate_mirror_struct(
+                &mut buf,
+                "flowi_sys",
+                sdef,
+                &defs[1].base_filename,
+                &raii_handles,
+            )
+            .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+
+        let dropdown = emit_mirror("DropdownConfig");
+        assert!(
+            !dropdown.contains("#[derive(Copy, Clone)]"),
+            "DropdownConfig omits Copy/Clone: {dropdown}"
+        );
+        assert!(
+            dropdown.contains("pub search_state: Option<&'a mut super::text_input::TextInput>,"),
+            "cross-module handle uses super::<mod>::<Facade>: {dropdown}"
+        );
+        assert!(
+            dropdown.contains("search_state: None,"),
+            "DropdownConfig Default initializes to None: {dropdown}"
+        );
+        assert!(
+            dropdown.contains(
+                "search_state: self.search_state.map_or(core::ptr::null_mut(), |v| v.handle),"
+            ),
+            "DropdownConfig to_sys lowers handle: {dropdown}"
+        );
+
+        let handle_only = emit_mirror("HandleOnlyConfig");
+        assert!(
+            !handle_only.contains("#[derive(Copy, Clone)]")
+                && handle_only.contains("pub struct HandleOnlyConfig<'a> {")
+                && handle_only
+                    .contains("pub search_state: Option<&'a mut super::text_input::TextInput>,"),
+            "handle-only mirror gets lifetime and omits Copy/Clone: {handle_only}"
+        );
+        assert!(
+            !handle_only.contains("unsafe"),
+            "handle-only mirror needs neither zeroed() nor unsafe to_sys: {handle_only}"
+        );
+
+        let outer = emit_mirror("OuterConfig");
+        assert!(
+            !outer.contains("#[derive(Copy, Clone)]")
+                && outer.contains("pub struct OuterConfig<'a> {")
+                && outer
+                    .contains("pub inner: crate::generated::widget_config::HandleOnlyConfig<'a>,"),
+            "outer mirror transitively borrows and omits Copy/Clone: {outer}"
+        );
+
+        let raw_opaque = emit_mirror("RawOpaqueConfig");
+        assert!(
+            raw_opaque.contains("#[derive(Copy, Clone)]")
+                && raw_opaque.contains("pub struct RawOpaqueConfig {")
+                && raw_opaque.contains("pub raw: *mut flowi_sys::RawOpaque,")
+                && raw_opaque.contains("raw: core::ptr::null_mut(),")
+                && raw_opaque.contains("raw: self.raw,"),
+            "opaque handle without RAII façade remains raw and Copy/Clone: {raw_opaque}"
+        );
+
+        let ti_api = &defs[0].apis[0];
+        let mut raii_buf = Vec::new();
+        RustGen::generate_raii_facade(
+            &mut raii_buf,
+            "flowi_sys",
+            ti_api,
+            RustGen::api_drop_fn(ti_api).unwrap(),
+        )
+        .unwrap();
+        let raii = String::from_utf8(raii_buf).unwrap();
+
+        let emit_fn = |api_name: &str| {
+            let api = defs[1].apis.iter().find(|a| a.name == api_name).unwrap();
+            let mut buf = Vec::new();
+            RustGen::generate_facade_fn(&mut buf, "flowi_sys", &api.functions[0], None).unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let dropdown_fn = emit_fn("Dropdown");
+        let handle_only_fn = emit_fn("HandleOnly");
+        let outer_fn = emit_fn("Outer");
+        assert!(
+            handle_only_fn.contains("HandleOnlyConfig<'_>") && outer_fn.contains("OuterConfig<'_>"),
+            "referring façade slots carry elided lifetime: {handle_only_fn}\n{outer_fn}"
+        );
+
+        let Some(rustc) = find_rustc() else {
+            eprintln!("cross-module mut handle mirror compile test skipped: no rustc on PATH");
+            return;
+        };
+        let src = format!(
+            "#![deny(unused_unsafe)]\n\
+             pub mod flowi_sys {{\n\
+                 pub enum TextInputState {{}}\n\
+                 pub enum RawOpaque {{}}\n\
+                 #[repr(C)] #[derive(Copy, Clone)] pub struct RawStr {{ pub data: *const core::ffi::c_char, pub packed: u64 }}\n\
+                 #[repr(C)] pub struct DropdownConfig {{ pub cancel_label: RawStr, pub search_state: *mut TextInputState }}\n\
+                 #[repr(C)] pub struct HandleOnlyConfig {{ pub search_state: *mut TextInputState }}\n\
+                 #[repr(C)] pub struct OuterConfig {{ pub inner: HandleOnlyConfig }}\n\
+                 #[repr(C)] pub struct RawOpaqueConfig {{ pub raw: *mut RawOpaque }}\n\
+                 extern \"C\" {{\n\
+                     pub fn fl_frame_str(ptr: *const core::ffi::c_char, len: usize) -> RawStr;\n\
+                     pub fn fl_text_input_destroy(state: *mut TextInputState);\n\
+                     pub fn fl_dropdown_impl(label: RawStr, config: DropdownConfig);\n\
+                     pub fn fl_handle_only_open(config: HandleOnlyConfig);\n\
+                     pub fn fl_outer_open(config: OuterConfig);\n\
+                 }}\n\
+             }}\n\
+             pub mod generated {{\n\
+                 pub mod text_input {{\n\
+                     use crate::flowi_sys;\n\
+                     {raii}\n\
+                 }}\n\
+                 pub mod widget_config {{\n\
+                     use crate::flowi_sys;\n\
+                     {dropdown}\n\
+                     {handle_only}\n\
+                     {outer}\n\
+                     {raw_opaque}\n\
+                     pub struct Dropdown;\n\
+                     impl Dropdown {{\n{dropdown_fn}}}\n\
+                     pub struct HandleOnly;\n\
+                     impl HandleOnly {{\n{handle_only_fn}}}\n\
+                     pub struct Outer;\n\
+                     impl Outer {{\n{outer_fn}}}\n\
+                 }}\n\
+             }}\n\
+             pub fn _use(input: &mut generated::text_input::TextInput) {{\n\
+                 use crate::generated::widget_config::{{Dropdown, DropdownConfig, HandleOnly, HandleOnlyConfig, Outer, OuterConfig, RawOpaqueConfig}};\n\
+                 Dropdown::new(\"Preset\", DropdownConfig {{ cancel_label: \"Cancel\", search_state: Some(input) }});\n\
+                 HandleOnly::open(HandleOnlyConfig {{ search_state: Some(input) }});\n\
+                 Outer::open(OuterConfig {{ inner: HandleOnlyConfig {{ search_state: Some(input) }} }});\n\
+                 let r = RawOpaqueConfig::default();\n\
+                 let _copy = r;\n\
+                 let _again = r;\n\
+                 let _ = r.to_sys();\n\
+             }}\n",
+        );
+        assert!(
+            rustc_compiles(rustc, "cross_mod_mut_handle_mirror", &src),
+            "cross-module mut handle mirror + façades must compile cleanly"
+        );
+    }
+
+    #[test]
+    fn raii_handle_facades_omits_ambiguous_owners() {
+        let mut a = ApiDef::default();
+        ApiParser::parse_string(
+            "#[attributes(Opaque)]\n\
+             struct SharedState {}\n\
+             api First { [drop] destroy(state: *SharedState) }",
+            "first.def",
+            &mut a,
+        );
+        let mut b = ApiDef::default();
+        ApiParser::parse_string(
+            "api Second { [drop] destroy(state: *SharedState) }",
+            "second.def",
+            &mut b,
+        );
+        let mut defs = vec![a, b];
+        ApiParser::second_pass(&mut defs, &crate::naming::FL);
+        assert!(
+            RustGen::raii_handle_facades(&defs).is_empty(),
+            "ambiguous handle ownership must not pick an arbitrary façade"
+        );
+    }
+
+    #[test]
+    fn generate_facade_skips_reference_def_raii_owners_and_lowers_owned_cross_mod() {
+        let base =
+            std::env::temp_dir().join(format!("api_gen_mirror_ref_def_{}", std::process::id()));
+        let api_dir = base.join("api");
+        let ref_dir = base.join("ref");
+        let facade_dir = base.join("facade");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::create_dir_all(&ref_dir).unwrap();
+
+        std::fs::write(
+            ref_dir.join("ext_input.def"),
+            "#[attributes(Opaque)]\n\
+             struct ExtState {}\n\
+             api ExtInput { [drop] destroy(state: *ExtState) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            api_dir.join("local_input.def"),
+            "#[attributes(Opaque)]\n\
+             struct LocalState {}\n\
+             api LocalInput { [drop] destroy(state: *LocalState) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            api_dir.join("widget.def"),
+            "#[attributes(Mirror)]\n\
+             struct ExtOnlyConfig { state: *ExtState, }\n\
+             #[attributes(Mirror)]\n\
+             struct LocalOnlyConfig { state: *LocalState, }\n\
+             api Widget {\n\
+                 use_ext(config: ExtOnlyConfig)\n\
+                 use_local(config: LocalOnlyConfig)\n\
+             }\n",
+        )
+        .unwrap();
+
+        let cfg = crate::Config {
+            api_dir,
+            reference_dirs: vec![ref_dir],
+            facade_dir: Some(facade_dir.clone()),
+            ..Default::default()
+        };
+        crate::generate(&cfg).expect("generate");
+
+        let widget_rs = std::fs::read_to_string(facade_dir.join("widget.rs")).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        let (ext_block, local_block) = widget_rs
+            .split_once("/// The safe twin of [`flowi_sys::LocalOnlyConfig`]")
+            .expect("both twins emitted");
+        assert!(
+            ext_block.contains("#[derive(Copy, Clone)]")
+                && ext_block.contains("pub struct ExtOnlyConfig {")
+                && ext_block.contains("pub state: *mut flowi_sys::ExtState,")
+                && ext_block.contains("state: core::ptr::null_mut(),")
+                && widget_rs
+                    .contains("pub fn use_ext(config: crate::generated::widget::ExtOnlyConfig)"),
+            "reference-def RAII owner must not emit a missing super::<mod>::<Facade>: {widget_rs}"
+        );
+        let (local_struct_section, _) = local_block
+            .split_once("impl Default for LocalOnlyConfig")
+            .expect("LocalOnlyConfig impl Default");
+        assert!(
+            !local_struct_section.contains("#[derive(Copy, Clone)]")
+                && local_struct_section.contains("pub struct LocalOnlyConfig<'a> {")
+                && local_struct_section
+                    .contains("pub state: Option<&'a mut super::local_input::LocalInput>,")
+                && local_block.contains("state: None,")
+                && local_block
+                    .contains("state: self.state.map_or(core::ptr::null_mut(), |v| v.handle),")
+                && widget_rs.contains(
+                    "pub fn use_local(config: crate::generated::widget::LocalOnlyConfig<'_>)"
+                ),
+            "owned cross-module RAII owner must lower through generate(): {widget_rs}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "`[retained]` cannot take mirrored config `SearchConfig`")]
+    fn retained_slot_rejects_mirror_with_mut_raii_handle() {
+        let def = parse_one(
+            "#[attributes(Opaque)]\n\
+             struct TextInputState {}\n\
+             api TextInput { [drop] destroy(state: *TextInputState) }\n\
+             #[attributes(Mirror)]\n\
+             struct SearchConfig { state: *TextInputState, }\n\
+             api Search { [retained] save(config: SearchConfig) }",
+            "search.def",
+        );
+        let mut buf = Vec::new();
+        let _ = RustGen::generate_facade_fn(&mut buf, "flowi_sys", &def.apis[1].functions[0], None);
+    }
+
+    #[test]
+    fn retained_slot_allows_string_only_mirror_alongside_retained_const_ptr() {
+        let def = parse_one(
+            "struct Palette { r: u8, }\n\
+             #[attributes(Mirror)]\n\
+             struct LabelConfig { text: String, }\n\
+             api Theme { [retained] update(palette: *const Palette, config: LabelConfig) }",
+            "theme.def",
+        );
+        let mut buf = Vec::new();
+        RustGen::generate_facade_fn(&mut buf, "flowi_sys", &def.apis[0].functions[0], None)
+            .expect("string-only mirror must stay legal alongside a retained *const arg");
+        let facade = String::from_utf8(buf).unwrap();
+        assert!(
+            facade.contains("config: crate::generated::theme::LabelConfig<'_>")
+                && facade.contains("config.to_sys()"),
+            "mixed retained slot must emit normally: {facade}"
         );
     }
 

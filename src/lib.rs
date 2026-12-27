@@ -346,7 +346,10 @@ pub fn generate(cfg: &Config) -> Result<Summary, Error> {
         api_defs.iter().map(|d| d.base_filename.clone()).collect();
     for dir in &cfg.reference_dirs {
         for path in &defs_in(dir)? {
-            let mut api_def = ApiDef::default();
+            let mut api_def = ApiDef {
+                is_reference: true,
+                ..Default::default()
+            };
             ApiParser::parse_file_with_policy(path, &mut api_def, cfg.enforce_comment_policy);
             if owned.contains(&api_def.base_filename) {
                 return Err(Error::Config(format!(
