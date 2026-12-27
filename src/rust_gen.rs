@@ -571,13 +571,8 @@ impl RustGen {
                     lowered.params.push(format!("{}: &[{}]", name, elem_ty));
                     lowered.ffi.push(format!("{}.as_ptr()", name));
                 }
-                let size_ident = Self::push_checked_u32_len(
-                    surface,
-                    func,
-                    &mut lowered,
-                    &mut used_names,
-                    &name,
-                );
+                let size_ident =
+                    Self::push_checked_u32_len(surface, func, &mut lowered, &mut used_names, &name);
                 lowered.ffi.push(size_ident);
                 i += 1;
                 continue;
@@ -594,9 +589,7 @@ impl RustGen {
                     continue;
                 }
                 if arg.type_name == "LayoutId" && arg.vtype == VariableType::Regular {
-                    lowered
-                        .params
-                        .push(format!("{name}: {LAYOUT_ID_PARAM_TY}"));
+                    lowered.params.push(format!("{name}: {LAYOUT_ID_PARAM_TY}"));
                     lowered
                         .pre
                         .push(format!("let {name}: crate::LayoutId<'_> = {name}.into();"));
@@ -1516,7 +1509,10 @@ impl RustGen {
         writeln!(f)?;
         writeln!(f, "{indent}/// Returns `true` if this table can serve the requested versioned service name")?;
         writeln!(f, "{indent}/// via its layout-compatible prefix; constructing a full v{version} reference")?;
-        writeln!(f, "{indent}/// still requires an independently verified v{version} layout.")?;
+        writeln!(
+            f,
+            "{indent}/// still requires an independently verified v{version} layout."
+        )?;
         writeln!(f, "{indent}#[inline]")?;
         writeln!(
             f,
@@ -2976,7 +2972,11 @@ impl RustGen {
                 continue;
             }
             let shorthand = Self::has_vtable_default_shorthand(func, borrowed_configs);
-            add_pair(&mut occupied, Self::facade_method_name(&func.name), shorthand);
+            add_pair(
+                &mut occupied,
+                Self::facade_method_name(&func.name),
+                shorthand,
+            );
         }
         let mut borrowed_shorthands: std::collections::HashSet<&str> =
             std::collections::HashSet::new();
@@ -3010,7 +3010,8 @@ impl RustGen {
             let preferred = Self::vtable_scope_closure_name(func);
             let is_free = |cand: &str| {
                 !occupied.contains(&Self::rust_ident(cand))
-                    && (!shorthand || !occupied.contains(&Self::rust_ident(&format!("{cand}_with"))))
+                    && (!shorthand
+                        || !occupied.contains(&Self::rust_ident(&format!("{cand}_with"))))
             };
             let chosen = if is_free(&preferred) {
                 preferred
@@ -3241,10 +3242,7 @@ impl RustGen {
             writeln!(f)?;
             (guard_with, closure_with)
         } else {
-            (
-                Self::rust_ident(base_name),
-                Self::rust_ident(closure_base),
-            )
+            (Self::rust_ident(base_name), Self::rust_ident(closure_base))
         };
 
         Self::write_comment(f, &func.doc_comments, 4)?;
@@ -3324,11 +3322,13 @@ impl RustGen {
         for func in &api.functions {
             if func.is_scope_begin {
                 if let Some(end_fn) = ApiParser::vtable_scope_end(api, func) {
-                    let idx = *end_idx_by_name.entry(end_fn.name.as_str()).or_insert_with(|| {
-                        let idx = scope_guards.len();
-                        scope_guards.push((end_fn, Self::vtable_scope_guard_name(api, end_fn)));
-                        idx
-                    });
+                    let idx = *end_idx_by_name
+                        .entry(end_fn.name.as_str())
+                        .or_insert_with(|| {
+                            let idx = scope_guards.len();
+                            scope_guards.push((end_fn, Self::vtable_scope_guard_name(api, end_fn)));
+                            idx
+                        });
                     scope_guard_by_begin.insert(func.name.as_str(), idx);
                 }
             }
@@ -6345,7 +6345,9 @@ pub(crate) mod tests {
         );
         assert!(!out.contains("fn raw"), "manual slot skipped");
         assert!(
-            out.contains("pub fn begin<'id>(menu_id: impl Into<crate::LayoutId<'id>>) -> Option<f32>"),
+            out.contains(
+                "pub fn begin<'id>(menu_id: impl Into<crate::LayoutId<'id>>) -> Option<f32>"
+            ),
             "LayoutId + option out-param, _impl stripped: {out}"
         );
         assert!(
@@ -6620,7 +6622,9 @@ pub(crate) mod tests {
             "stateless slice param collapses ptr+count: {sout}"
         );
         assert!(
-            sout.contains("let Ok(ordered_ids_size) = u32::try_from(ordered_ids.len()) else { return; };"),
+            sout.contains(
+                "let Ok(ordered_ids_size) = u32::try_from(ordered_ids.len()) else { return; };"
+            ),
             "stateless u32 slice checks length before calling: {sout}"
         );
         assert!(
@@ -9461,11 +9465,13 @@ pub(crate) mod tests {
              }",
             "ui_core.def",
         );
-        let dir = std::env::temp_dir().join(format!("api_gen_rs_ver_vtable_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_rs_ver_vtable_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let v1_reg = crate::layout::TypeRegistry::build(std::slice::from_ref(&v1_def));
-        let v1_refs = crate::doc_refs::DocRefs::new(std::slice::from_ref(&v1_def), &crate::naming::FL);
+        let v1_refs =
+            crate::doc_refs::DocRefs::new(std::slice::from_ref(&v1_def), &crate::naming::FL);
         RustGen::generate(
             dir.to_str().unwrap(),
             &v1_def,
@@ -9479,7 +9485,8 @@ pub(crate) mod tests {
         let v1_raw_rs = std::fs::read_to_string(dir.join("ui_core_v1.rs")).unwrap();
         let v1_facade_rs = emit_to_temp("ver_vtable_v1_facade", &v1_def, true, "crate::v1_sys");
         let reg = crate::layout::TypeRegistry::build(std::slice::from_ref(&def));
-        let doc_refs = crate::doc_refs::DocRefs::new(std::slice::from_ref(&def), &crate::naming::FL);
+        let doc_refs =
+            crate::doc_refs::DocRefs::new(std::slice::from_ref(&def), &crate::naming::FL);
         RustGen::generate(
             dir.to_str().unwrap(),
             &def,
@@ -9494,9 +9501,19 @@ pub(crate) mod tests {
         let facade_rs = emit_to_temp("ver_vtable_facade", &def, true, "crate::sys");
 
         assert!(raw_rs.contains("pub const VERSION: u32 = 2;"), "{raw_rs}");
-        assert!(raw_rs.contains("pub const SERVICE_NAME: &'static str = \"prodbg.ui.core.v2\";"), "{raw_rs}");
-        assert!(raw_rs.contains("unsafe impl crate::ServiceVtable for UiCore {"), "{raw_rs}");
-        assert!(facade_rs.contains("u32::try_from(vals.len()).expect(\"slice length exceeds u32::MAX\")"), "{facade_rs}");
+        assert!(
+            raw_rs.contains("pub const SERVICE_NAME: &'static str = \"prodbg.ui.core.v2\";"),
+            "{raw_rs}"
+        );
+        assert!(
+            raw_rs.contains("unsafe impl crate::ServiceVtable for UiCore {"),
+            "{raw_rs}"
+        );
+        assert!(
+            facade_rs
+                .contains("u32::try_from(vals.len()).expect(\"slice length exceeds u32::MAX\")"),
+            "{facade_rs}"
+        );
         assert!(!facade_rs.contains("vals.len() as u32"), "{facade_rs}");
 
         let Some(rustc) = find_rustc() else {
@@ -9560,13 +9577,26 @@ pub(crate) mod tests {
         let bin_path = dir.join("ver_vtable_test");
         std::fs::write(&src_path, &harness).unwrap();
         let compile = std::process::Command::new(rustc)
-            .args(["--edition=2021", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .args([
+                "--edition=2021",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn rustc");
-        assert!(compile.status.success(), "rustc failed:\n{}\n{harness}", String::from_utf8_lossy(&compile.stderr));
+        assert!(
+            compile.status.success(),
+            "rustc failed:\n{}\n{harness}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
         let run = std::process::Command::new(&bin_path).output().expect("run");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(run.status.success(), "runtime failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        assert!(
+            run.status.success(),
+            "runtime failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     #[test]
@@ -9666,13 +9696,26 @@ pub(crate) mod tests {
         let bin = dir.join("shadow");
         std::fs::write(&src, &harness).unwrap();
         let compile = std::process::Command::new(rustc)
-            .args(["--edition=2021", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .args([
+                "--edition=2021",
+                src.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn rustc");
-        assert!(compile.status.success(), "rustc failed:\n{}\n{harness}", String::from_utf8_lossy(&compile.stderr));
+        assert!(
+            compile.status.success(),
+            "rustc failed:\n{}\n{harness}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
         let run = std::process::Command::new(&bin).output().expect("run");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(run.status.success(), "runtime failed:\n{}", String::from_utf8_lossy(&run.stderr));
+        assert!(
+            run.status.success(),
+            "runtime failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     #[test]
@@ -9687,7 +9730,8 @@ pub(crate) mod tests {
         );
         let facade_rs = emit_to_temp("scope_arr_facade", &def, true, "crate::sys");
         assert!(
-            facade_rs.contains("u32::try_from(widths.len()).expect(\"slice length exceeds u32::MAX\")"),
+            facade_rs
+                .contains("u32::try_from(widths.len()).expect(\"slice length exceeds u32::MAX\")"),
             "{facade_rs}"
         );
         assert!(!facade_rs.contains("else { return; }"), "{facade_rs}");
@@ -9737,7 +9781,9 @@ pub(crate) mod tests {
         }
         // Only one shared guard struct is emitted for many-to-one pairing.
         assert_eq!(
-            facade_rs.matches("pub struct DemoUiPopoverScope<'a>").count(),
+            facade_rs
+                .matches("pub struct DemoUiPopoverScope<'a>")
+                .count(),
             1,
             "{facade_rs}"
         );
@@ -9893,7 +9939,12 @@ pub(crate) mod tests {
         let bin = dir.join("scopes_test");
         std::fs::write(&src, &harness).unwrap();
         let compile = std::process::Command::new(rustc)
-            .args(["--edition=2021", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .args([
+                "--edition=2021",
+                src.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn rustc");
         assert!(
@@ -9932,7 +9983,8 @@ pub(crate) mod tests {
             "{facade_rs}"
         );
         assert!(
-            facade_rs.contains("pub fn begin_popover_at(&self, x: f32) -> LegacyUiPopoverScope<'a>"),
+            facade_rs
+                .contains("pub fn begin_popover_at(&self, x: f32) -> LegacyUiPopoverScope<'a>"),
             "{facade_rs}"
         );
         assert!(
@@ -10092,14 +10144,20 @@ pub(crate) mod tests {
                  assert_eq!(mock.scope_ends, 1);\n\
              }}\n"
         );
-        let dir = std::env::temp_dir().join(format!("api_gen_rs_edge_scopes_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_rs_edge_scopes_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("edge_scopes.rs");
         let bin = dir.join("edge_scopes");
         std::fs::write(&src, &harness).unwrap();
         let compile = std::process::Command::new(rustc)
-            .args(["--edition=2021", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .args([
+                "--edition=2021",
+                src.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn rustc");
         assert!(

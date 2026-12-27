@@ -345,7 +345,7 @@ pub struct Function {
 #[derive(Debug, Clone)]
 pub enum StructProjItem {
     Omit(String),
-    Replace(Variable),
+    Replace(Box<Variable>),
 }
 
 #[derive(Debug, Clone)]
@@ -357,7 +357,7 @@ pub struct StructProjection {
 #[derive(Debug, Clone)]
 pub enum ApiProjArg {
     Out(String),
-    Replace(Variable),
+    Replace(Box<Variable>),
 }
 
 #[derive(Debug, Clone)]
@@ -1328,10 +1328,8 @@ impl ApiParser {
                                             "{}: duplicate `prefix` option in #[vtable(...)]",
                                             def_file
                                         );
-                                        let quoted = opt
-                                            .into_inner()
-                                            .next()
-                                            .expect("vtable quoted prefix");
+                                        let quoted =
+                                            opt.into_inner().next().expect("vtable quoted prefix");
                                         if let Some(p) = quoted.into_inner().next() {
                                             macro_prefix = Some(p.as_str().to_owned());
                                         }
@@ -1430,9 +1428,8 @@ impl ApiParser {
                                         items.push(StructProjItem::Omit(field));
                                     }
                                     Rule::var => {
-                                        items.push(StructProjItem::Replace(Self::get_variable(
-                                            inner,
-                                            &doc_comments,
+                                        items.push(StructProjItem::Replace(Box::new(
+                                            Self::get_variable(inner, &doc_comments),
                                         )));
                                     }
                                     _ => (),
@@ -1486,7 +1483,10 @@ impl ApiParser {
                                 args.push(ApiProjArg::Out(field));
                             }
                             Rule::var => {
-                                args.push(ApiProjArg::Replace(Self::get_variable(inner, &[])));
+                                args.push(ApiProjArg::Replace(Box::new(Self::get_variable(
+                                    inner,
+                                    &[],
+                                ))));
                             }
                             _ => (),
                         }
@@ -1510,7 +1510,10 @@ impl ApiParser {
         }
         let source_api = names.remove(0);
         let source_fn = names.remove(0);
-        let alias = names.into_iter().next().unwrap_or_else(|| source_fn.clone());
+        let alias = names
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| source_fn.clone());
         Function {
             doc_comments: doc_comments.to_owned(),
             name: alias,
@@ -1568,7 +1571,8 @@ impl ApiParser {
                         function.since.is_none(),
                         "api_gen: duplicate `[since(...)]` on vtable slot"
                     );
-                    function.since = Some(Self::parse_positive_u32(entry, "api_gen: `[since(...)]`"));
+                    function.since =
+                        Some(Self::parse_positive_u32(entry, "api_gen: `[since(...)]`"));
                 }
                 Rule::drop_typ => function.is_drop = true,
                 Rule::const_typ => function.is_const = true,
@@ -2098,15 +2102,15 @@ impl ApiParser {
                                 target_name,
                                 field
                             );
-                            let idx = vars
-                                .iter()
-                                .position(|v| v.name == field)
-                                .unwrap_or_else(|| {
-                                    panic!(
+                            let idx =
+                                vars.iter()
+                                    .position(|v| v.name == field)
+                                    .unwrap_or_else(|| {
+                                        panic!(
                                         "{}: struct `{}` cannot omit unknown field `{}` from `{}`",
                                         target_file, target_name, field, proj.source
                                     )
-                                });
+                                    });
                             vars.remove(idx);
                         }
                         StructProjItem::Replace(new_var) => {
@@ -2126,7 +2130,7 @@ impl ApiParser {
                                         target_file, target_name, new_var.name, proj.source
                                     )
                                 });
-                            let mut merged = new_var;
+                            let mut merged = *new_var;
                             if merged.doc_comments.is_empty() {
                                 merged.doc_comments = vars[idx].doc_comments.clone();
                             }
@@ -2301,7 +2305,10 @@ impl ApiParser {
                                 assert!(
                                     touched.insert(arg_name.clone()),
                                     "{}: vtable api `{}` slot `{}` repeats projection arg `{}`",
-                                    def_file, api.name, func.name, arg_name
+                                    def_file,
+                                    api.name,
+                                    func.name,
+                                    arg_name
                                 );
                                 let idx = args
                                     .iter()
@@ -2340,7 +2347,10 @@ impl ApiParser {
                                 assert!(
                                     touched.insert(new_arg.name.clone()),
                                     "{}: vtable api `{}` slot `{}` repeats projection arg `{}`",
-                                    def_file, api.name, func.name, new_arg.name
+                                    def_file,
+                                    api.name,
+                                    func.name,
+                                    new_arg.name
                                 );
                                 let idx = args
                                     .iter()
@@ -2356,7 +2366,7 @@ impl ApiParser {
                                             proj.source_fn
                                         )
                                     });
-                                let mut merged = new_arg;
+                                let mut merged = *new_arg;
                                 if merged.doc_comments.is_empty() {
                                     merged.doc_comments = args[idx].doc_comments.clone();
                                 }
@@ -2398,12 +2408,16 @@ impl ApiParser {
                             assert!(
                                 !Self::is_c_keyword(&ret_field_name),
                                 "{}: result struct `{}` synthesized field `{}` is a C/C++ keyword",
-                                def_file, result_name, ret_field_name
+                                def_file,
+                                result_name,
+                                ret_field_name
                             );
                             assert!(
                                 seen_fields.insert(ret_field_name.clone()),
                                 "{}: result struct `{}` has duplicate field `{}`",
-                                def_file, result_name, ret_field_name
+                                def_file,
+                                result_name,
+                                ret_field_name
                             );
                             ret.name = ret_field_name;
                             result_fields.push(ret);
@@ -2412,12 +2426,16 @@ impl ApiParser {
                             assert!(
                                 !Self::is_c_keyword(&out.name),
                                 "{}: result struct `{}` synthesized field `{}` is a C/C++ keyword",
-                                def_file, result_name, out.name
+                                def_file,
+                                result_name,
+                                out.name
                             );
                             assert!(
                                 seen_fields.insert(out.name.clone()),
                                 "{}: result struct `{}` has duplicate field `{}`",
-                                def_file, result_name, out.name
+                                def_file,
+                                result_name,
+                                out.name
                             );
                             result_fields.push(out);
                         }
@@ -2833,12 +2851,12 @@ impl ApiParser {
                         MAX_VTABLE_VERSION,
                         version
                     );
-                    let has_version_suffix = spec
-                        .service_name
-                        .rsplit_once(".v")
-                        .is_some_and(|(_, suffix)| {
-                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-                        });
+                    let has_version_suffix =
+                        spec.service_name
+                            .rsplit_once(".v")
+                            .is_some_and(|(_, suffix)| {
+                                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                            });
                     assert!(
                         !has_version_suffix,
                         "{}: versioned vtable api `{}` service id `{}` must not already end in `.v<digits>`",
@@ -2876,7 +2894,8 @@ impl ApiParser {
                 assert!(
                     api.frame_context.is_none(),
                     "{}: vtable api `{}` does not support #[frame_context]",
-                    def.filename, api.name
+                    def.filename,
+                    api.name
                 );
                 assert!(
                     !api.is_thread_safe,
@@ -2898,7 +2917,8 @@ impl ApiParser {
                     vec![format!("{struct_stem}_SERVICE_NAME")]
                 };
                 for meta in meta_macros {
-                    if let Some(prev) = c_names.insert(meta.clone(), format!("{} metadata", api.name))
+                    if let Some(prev) =
+                        c_names.insert(meta.clone(), format!("{} metadata", api.name))
                     {
                         panic!(
                             "{}: vtable C metadata macro `{}` for `{}` collides with `{}`",
@@ -2953,7 +2973,9 @@ impl ApiParser {
                     assert!(
                         func.frame_guard.is_none(),
                         "{}: vtable api `{}` slot `{}` does not support [frame]",
-                        def.filename, api.name, func.name
+                        def.filename,
+                        api.name,
+                        func.name
                     );
                     assert!(
                         !func.is_drop,
@@ -5217,7 +5239,10 @@ mod tests {
             .expect("PluginWidgetConfig");
         assert_eq!(pw.doc_comments, vec!["Shared widget settings."]);
         assert_eq!(
-            pw.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            pw.variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["id_override", "tab_index"]
         );
         assert_eq!(pw.variables[0].doc_comments, vec!["Custom id."]);
@@ -5277,10 +5302,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "unresolved or cyclic struct projection")]
     fn struct_projection_rejects_cycles() {
-        resolved(
-            "struct A from B {}\nstruct B from A {}",
-            "bad.def",
-        );
+        resolved("struct A from B {}\nstruct B from A {}", "bad.def");
     }
 
     #[test]
@@ -5418,7 +5440,11 @@ mod tests {
         let mut b = ApiDef::default();
         ApiParser::parse_string("struct Target from Base {}", "b.def", &mut b);
         let mut c = ApiDef::default();
-        ApiParser::parse_string("struct Other { y: i32 }\nstruct Base from Other {}", "c.def", &mut c);
+        ApiParser::parse_string(
+            "struct Other { y: i32 }\nstruct Base from Other {}",
+            "c.def",
+            &mut c,
+        );
         let mut defs = vec![a, b, c];
         ApiParser::second_pass(&mut defs, &crate::naming::FL);
     }
@@ -5494,7 +5520,10 @@ mod tests {
                 version: Some(2),
             })
         );
-        assert_eq!(def.apis[1].vtable.as_ref().unwrap().full_service_name(), "prodbg.ui.core.v2");
+        assert_eq!(
+            def.apis[1].vtable.as_ref().unwrap().full_service_name(),
+            "prodbg.ui.core.v2"
+        );
         assert_eq!(def.apis[1].functions[0].since, None);
         assert_eq!(def.apis[1].functions[1].since, Some(1));
         assert_eq!(def.apis[1].functions[2].since, Some(2));
@@ -5571,10 +5600,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "only supported on #[vtable(..., version = N)]")]
     fn non_vtable_api_rejects_since() {
-        resolved(
-            "api Core { [since(1)] text(s: String) }",
-            "core.def",
-        );
+        resolved("api Core { [since(1)] text(s: String) }", "core.def");
     }
 
     #[test]
@@ -5735,9 +5761,7 @@ mod tests {
         );
         let api = &def.apis[0];
         let empty = HashSet::new();
-        let names = crate::rust_gen::RustGen::resolve_vtable_scope_names(
-            api, true, &empty, &empty,
-        );
+        let names = crate::rust_gen::RustGen::resolve_vtable_scope_names(api, true, &empty, &empty);
         assert_eq!(
             names.get("begin_row").map(|n| n.closure_base.as_str()),
             Some("with_row")

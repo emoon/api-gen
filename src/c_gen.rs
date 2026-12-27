@@ -3448,7 +3448,10 @@ mod tests {
         .expect("generate versioned vtable header");
         let hdr = std::fs::read_to_string(dir.join("ui/ui_core.h")).expect("read");
         assert!(hdr.contains("#define PD_UI_CORE_VERSION 2"), "{hdr}");
-        assert!(hdr.contains("#define PD_UI_CORE_SERVICE \"prodbg.ui.core.v2\""), "{hdr}");
+        assert!(
+            hdr.contains("#define PD_UI_CORE_SERVICE \"prodbg.ui.core.v2\""),
+            "{hdr}"
+        );
         assert!(hdr.contains("typedef struct PdUiCore {"), "{hdr}");
         assert!(hdr.contains("#define pd_text("), "{hdr}");
         assert!(hdr.contains("#define pd_panel(_fl_vtable__, ...)"), "{hdr}");
@@ -3471,7 +3474,9 @@ mod tests {
         Cgen::generate_api_decls(&mut buf, &def.apis[0], &crate::naming::FL).expect("api decls");
         let out = String::from_utf8(buf).expect("utf8");
         assert!(
-            out.contains("#define fl_plot_draw(...) fl_plot_draw_impl((FlPlotOptions) { __VA_ARGS__ })"),
+            out.contains(
+                "#define fl_plot_draw(...) fl_plot_draw_impl((FlPlotOptions) { __VA_ARGS__ })"
+            ),
             "{out}"
         );
         assert!(
@@ -3489,7 +3494,10 @@ mod tests {
                      fl_plot_load_mount(1, opts);\n\
                  }}\n"
             );
-            assert!(compile_tu(cc, "options_no_shadow", &tu), "C TU failed:\n{tu}");
+            assert!(
+                compile_tu(cc, "options_no_shadow", &tu),
+                "C TU failed:\n{tu}"
+            );
         }
     }
 }

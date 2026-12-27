@@ -46,12 +46,9 @@ impl<'a> TypeIndex<'a> {
         match var.vtype {
             VariableType::Primitive => var.type_name != "void",
             VariableType::Str => true,
-            VariableType::Enum => self
-                .enums
-                .get(var.type_name.as_str())
-                .is_some_and(|edef| {
-                    edef.enum_type == EnumType::Bitflags || zero_variant(edef).is_some()
-                }),
+            VariableType::Enum => self.enums.get(var.type_name.as_str()).is_some_and(|edef| {
+                edef.enum_type == EnumType::Bitflags || zero_variant(edef).is_some()
+            }),
             VariableType::Regular => {
                 if let Some(edef) = self.enums.get(var.type_name.as_str()) {
                     return edef.enum_type == EnumType::Bitflags || zero_variant(edef).is_some();
@@ -73,7 +70,10 @@ impl<'a> TypeIndex<'a> {
                 if !visiting.insert(sdef.name.clone()) {
                     return false;
                 }
-                let ok = sdef.variables.iter().all(|f| self.is_zero_safe(f, visiting));
+                let ok = sdef
+                    .variables
+                    .iter()
+                    .all(|f| self.is_zero_safe(f, visiting));
                 visiting.remove(&sdef.name);
                 ok
             }
@@ -116,7 +116,10 @@ impl<'a> TypeIndex<'a> {
         if !visiting.insert(sdef.name.clone()) {
             return false;
         }
-        let found = sdef.variables.iter().any(|f| self.contains_str(f, visiting));
+        let found = sdef
+            .variables
+            .iter()
+            .any(|f| self.contains_str(f, visiting));
         visiting.remove(&sdef.name);
         found
     }
@@ -357,13 +360,9 @@ fn borrowed_default_kind(
                 }
             }
             VariableType::Regular => {
-                if types
-                    .structs
-                    .get(v.type_name.as_str())
-                    .is_some_and(|s| {
-                        !s.is_handle_type && !s.is_opaque() && s.has_attribute("Default")
-                    })
-                {
+                if types.structs.get(v.type_name.as_str()).is_some_and(|s| {
+                    !s.is_handle_type && !s.is_opaque() && s.has_attribute("Default")
+                }) {
                     continue;
                 }
                 let mut z_visiting = HashSet::new();
@@ -429,17 +428,18 @@ fn write_borrowed_default_impl<W: Write>(
             .get(var.type_name.as_str())
             .is_some_and(|s| !s.is_handle_type && !s.is_opaque() && s.has_attribute("Default"))
         {
-            writeln!(f, "            {field}: {raw}::{}::default(),", var.type_name)?;
+            writeln!(
+                f,
+                "            {field}: {raw}::{}::default(),",
+                var.type_name
+            )?;
         } else {
             writeln!(
                 f,
                 "            // SAFETY: api_gen verified `{raw}::{}` is zero-inhabited (no void, opaque, or zero-less enums).",
                 var.type_name
             )?;
-            writeln!(
-                f,
-                "            {field}: unsafe {{ core::mem::zeroed() }},"
-            )?;
+            writeln!(f, "            {field}: unsafe {{ core::mem::zeroed() }},")?;
         }
     }
     writeln!(f, "        }}")?;
@@ -481,7 +481,11 @@ pub(crate) fn write_borrowed_struct<W: Write>(
         } else if var.vtype == VariableType::Regular && borrowed.contains(var.type_name.as_str()) {
             writeln!(f, "    pub {field}: {}<'a>,", var.type_name)?;
         } else {
-            writeln!(f, "    pub {field}: {},", RustGen::rust_field_type(raw, var))?;
+            writeln!(
+                f,
+                "    pub {field}: {},",
+                RustGen::rust_field_type(raw, var)
+            )?;
         }
     }
     writeln!(f, "}}")?;
@@ -502,7 +506,10 @@ pub(crate) fn write_borrowed_struct<W: Write>(
     for var in &sdef.variables {
         let field = RustGen::rust_ident(&var.name);
         if var.vtype == VariableType::Str {
-            writeln!(f, "            {field}: {raw}::RawStr::borrow(self.{field}),")?;
+            writeln!(
+                f,
+                "            {field}: {raw}::RawStr::borrow(self.{field}),"
+            )?;
         } else if var.vtype == VariableType::Regular && borrowed.contains(var.type_name.as_str()) {
             writeln!(f, "            {field}: self.{field}.to_raw(),")?;
         } else {
@@ -535,11 +542,9 @@ pub(crate) fn write_borrowed_struct<W: Write>(
                     f,
                     "            // SAFETY: caller guarantees `raw.{field}` is readable, immutable, and valid for `'a`."
                 )?;
-                writeln!(
-                    f,
-                    "            {field}: unsafe {{ raw.{field}.as_str() }},"
-                )?;
-            } else if var.vtype == VariableType::Regular && borrowed.contains(var.type_name.as_str())
+                writeln!(f, "            {field}: unsafe {{ raw.{field}.as_str() }},")?;
+            } else if var.vtype == VariableType::Regular
+                && borrowed.contains(var.type_name.as_str())
             {
                 writeln!(
                     f,
@@ -591,12 +596,7 @@ struct HostParams {
     call_args: Vec<String>,
 }
 
-fn host_param_list(
-    raw: &str,
-    func: &Function,
-    borrowed: &HashSet<&str>,
-    pfx: &str,
-) -> HostParams {
+fn host_param_list(raw: &str, func: &Function, borrowed: &HashSet<&str>, pfx: &str) -> HostParams {
     let mut raw_params = vec![format!("{pfx}ctx: *mut core::ffi::c_void")];
     let mut trait_params = vec!["&mut self".to_owned()];
     let mut decode_stmts = Vec::new();
@@ -760,7 +760,10 @@ fn generate_api_host<W: Write>(
         f,
         "    /// (for example: outside an active frame or element admission limit exceeded)."
     )?;
-    writeln!(f, "    fn allow_call(&mut self, _slot: &'static str) -> bool {{")?;
+    writeln!(
+        f,
+        "    fn allow_call(&mut self, _slot: &'static str) -> bool {{"
+    )?;
     writeln!(f, "        true")?;
     writeln!(f, "    }}")?;
     writeln!(f)?;
@@ -852,10 +855,7 @@ fn generate_api_host<W: Write>(
         f,
         "    /// Callers must invoke slots serialized, non-reentrantly, and on the owning thread"
     )?;
-    writeln!(
-        f,
-        "    /// with valid borrowed arguments."
-    )?;
+    writeln!(f, "    /// with valid borrowed arguments.")?;
     writeln!(
         f,
         "    pub const unsafe fn vtable_from_ptr(adapter: *mut Self) -> {raw}::{name} {{"
@@ -1483,7 +1483,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_nozero_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_nozero_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -1509,7 +1510,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_opaque_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_opaque_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -1574,7 +1576,10 @@ fn exercises_adapter_end_to_end() {{
         assert!(out.contains("fn trampoline_type("), "{out}");
         assert!(!out.contains("trampoline_r#type"), "{out}");
         assert!(out.contains("_fl_ctx: *mut core::ffi::c_void"), "{out}");
-        assert!(out.contains("Self::dispatch(_fl_ctx, \"type\", _fl_fallback, _fl_call)"), "{out}");
+        assert!(
+            out.contains("Self::dispatch(_fl_ctx, \"type\", _fl_fallback, _fl_call)"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1604,14 +1609,21 @@ fn exercises_adapter_end_to_end() {{
         .unwrap();
         let out = std::fs::read_to_string(dir.join("pfx.rs")).unwrap();
         assert!(out.contains("_fl__ctx: *mut core::ffi::c_void"), "{out}");
-        assert!(out.contains("Self::dispatch(_fl__ctx, \"draw\", _fl__fallback, _fl__call)"), "{out}");
-        assert!(out.contains("_fl__host.draw(_fl_ctx, _fl_adapter)"), "{out}");
+        assert!(
+            out.contains("Self::dispatch(_fl__ctx, \"draw\", _fl__fallback, _fl__call)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("_fl__host.draw(_fl_ctx, _fl_adapter)"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn host_adapter_reuses_shared_default_configs_and_single_dispatch_helper() {
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_shared_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_shared_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let svc_dir = dir.join("svc");
         let facade_dir = dir.join("facade");
@@ -1642,12 +1654,29 @@ fn exercises_adapter_end_to_end() {{
         .unwrap();
         let facade_rs = std::fs::read_to_string(facade_dir.join("widgets.rs")).unwrap();
         let host_rs = std::fs::read_to_string(host_dir.join("widgets.rs")).unwrap();
-        assert!(facade_rs.contains("#[derive(Copy, Clone, Default)]"), "{facade_rs}");
-        assert!(facade_rs.contains("pub(crate) unsafe fn from_raw"), "{facade_rs}");
-        assert!(host_rs.contains("pub use crate::service_api::widgets::{Cfg};"), "{host_rs}");
+        assert!(
+            facade_rs.contains("#[derive(Copy, Clone, Default)]"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("pub(crate) unsafe fn from_raw"),
+            "{facade_rs}"
+        );
+        assert!(
+            host_rs.contains("pub use crate::service_api::widgets::{Cfg};"),
+            "{host_rs}"
+        );
         assert!(!host_rs.contains("pub struct Cfg"), "{host_rs}");
-        assert_eq!(host_rs.matches("unsafe fn dispatch<R>(").count(), 1, "{host_rs}");
-        assert_eq!(host_rs.matches("fn drop_swallowing_panic<T>(").count(), 1, "{host_rs}");
+        assert_eq!(
+            host_rs.matches("unsafe fn dispatch<R>(").count(),
+            1,
+            "{host_rs}"
+        );
+        assert_eq!(
+            host_rs.matches("fn drop_swallowing_panic<T>(").count(),
+            1,
+            "{host_rs}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1693,9 +1722,18 @@ fn exercises_adapter_end_to_end() {{
         .unwrap();
         let sys_rs = std::fs::read_to_string(rust_dir.join("defs.rs")).unwrap();
         let facade_rs = std::fs::read_to_string(facade_dir.join("defs.rs")).unwrap();
-        assert!(facade_rs.contains("impl Default for Inner<'_>"), "{facade_rs}");
-        assert!(facade_rs.contains("color: unsafe { core::mem::zeroed() }"), "{facade_rs}");
-        assert!(facade_rs.contains("id: unsafe { core::mem::zeroed() }"), "{facade_rs}");
+        assert!(
+            facade_rs.contains("impl Default for Inner<'_>"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("color: unsafe { core::mem::zeroed() }"),
+            "{facade_rs}"
+        );
+        assert!(
+            facade_rs.contains("id: unsafe { core::mem::zeroed() }"),
+            "{facade_rs}"
+        );
         assert!(!facade_rs.contains("ItemId::default()"), "{facade_rs}");
         assert!(
             facade_rs.contains("#[derive(Copy, Clone, Default)]\npub struct Outer<'a>"),
@@ -1705,7 +1743,10 @@ fn exercises_adapter_end_to_end() {{
             facade_rs.contains("#[derive(Copy, Clone)]\npub struct WithEnum<'a>"),
             "{facade_rs}"
         );
-        assert!(!facade_rs.contains("impl Default for WithEnum"), "{facade_rs}");
+        assert!(
+            !facade_rs.contains("impl Default for WithEnum"),
+            "{facade_rs}"
+        );
 
         let harness = dir.join("compile_check.rs");
         std::fs::write(
@@ -1792,7 +1833,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![upstream, svc];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_refstr_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_refstr_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         super::generate(
@@ -1824,7 +1866,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_ptrstr_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_ptrstr_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -1851,7 +1894,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_mixstr_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_mixstr_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -1877,7 +1921,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_slcstr_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_slcstr_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -1903,7 +1948,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_unistr_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_unistr_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -2089,7 +2135,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_arrfls_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_arrfls_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -2115,7 +2162,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_retstr_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_retstr_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = super::generate(
             dir.to_str().unwrap(),
@@ -2142,7 +2190,8 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Fl", "fl"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Fl", "fl"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_scopes_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("api_gen_vtable_scopes_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(super::generate(
             dir.to_str().unwrap(),
@@ -2154,9 +2203,15 @@ fn exercises_adapter_end_to_end() {{
         )
         .unwrap());
         let out = std::fs::read_to_string(dir.join("scopes_v1.rs")).unwrap();
-        assert!(out.contains("fn begin_box(&mut self, width: f32);"), "{out}");
+        assert!(
+            out.contains("fn begin_box(&mut self, width: f32);"),
+            "{out}"
+        );
         assert!(out.contains("fn end_box(&mut self);"), "{out}");
-        assert!(out.contains("pub const unsafe fn vtable_from_ptr(adapter: *mut Self)"), "{out}");
+        assert!(
+            out.contains("pub const unsafe fn vtable_from_ptr(adapter: *mut Self)"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2174,7 +2229,10 @@ fn exercises_adapter_end_to_end() {{
         let mut defs = vec![def];
         crate::api_parser::ApiParser::second_pass(&mut defs, &Naming::new("Pd", "pd"));
         let doc_refs = crate::doc_refs::DocRefs::new(&defs, &Naming::new("Pd", "pd"));
-        let dir = std::env::temp_dir().join(format!("api_gen_vtable_no_unused_unsafe_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "api_gen_vtable_no_unused_unsafe_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(super::generate(
@@ -2218,7 +2276,12 @@ fn exercises_adapter_end_to_end() {{
         let bin_path = dir.join("harness");
         std::fs::write(&src_path, &harness).unwrap();
         let compile = Command::new(rustc)
-            .args(["--edition=2021", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .args([
+                "--edition=2021",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn rustc");
         let _ = std::fs::remove_dir_all(&dir);
